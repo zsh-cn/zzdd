@@ -81,6 +81,8 @@ export interface WorldMapData {
   aaSpots: { x: number; z: number }[];
   supplySpots: { x: number; z: number }[];
   smokeColumns: { x: number; y: number; z: number }[];
+  /** Interior ground->2nd-floor stairways for traversal verification and navigation helpers. */
+  stairways: { x: number; zBottom: number; zTop: number; yGround: number; yTop: number }[];
   features2D: MapFeature2D[];
   flags: PointFlagVisual[];
   rangeTargets: RangeTargetSpot[];
@@ -203,6 +205,7 @@ class MapBuilder {
   waypoints = new WaypointGraph();
   features2D: MapFeature2D[] = [];
   smokeColumns: { x: number; y: number; z: number }[] = [];
+  stairways: { x: number; zBottom: number; zTop: number; yGround: number; yTop: number }[] = [];
   rangeTargets: RangeTargetSpot[] = [];
   ownedGeometries: THREE.BufferGeometry[] = [];
   ownedMaterials: THREE.Material[] = [];
@@ -446,10 +449,31 @@ class MapBuilder {
     const stepRun = 0.5;
     const stepDepth = 0.56;
     const stepH = fh / stepCount; // ~0.309m per step, well within 0.55m step-up limit
-    const stairX = cx + w * 0.28;
     const stairW = 2.2;
     const zFirst = cz - ((stepCount - 1) * stepRun) / 2;
     const zTop = zFirst + (stepCount - 1) * stepRun;
+    // Choose an interior stair X position whose approach & climb lane is clear of pre-existing solid colliders
+    // (e.g. oil tanks/bund walls placed before refinery halls). Falls back to default offset if all overlap.
+    const stairCandidates = [cx + w * 0.28, cx - w * 0.28, cx + w * 0.14, cx - w * 0.14, cx];
+    let stairX = stairCandidates[0];
+    const corridorClearAt = (sx: number) => {
+      const x0 = sx - stairW * 0.5 - 0.35, x1 = sx + stairW * 0.5 + 0.35;
+      const z0 = zFirst - stepDepth * 0.5 - 3.4, z1 = zTop + stepDepth * 0.5 + 2.0;
+      const yLo = gy + 0.15, yHi = gy + fh - 0.36;
+      for (const col of this.collision.colliders) {
+        if (!col.enabled || !col.blocksMove) continue;
+        if (col.maxY <= yLo || col.minY >= yHi || col.maxX <= x0 || col.minX >= x1 || col.maxZ <= z0 || col.minZ >= z1) continue;
+        return false;
+      }
+      return true;
+    };
+    if (stairsEnabled) {
+      for (const cand of stairCandidates) {
+        if (Math.abs(cand - cx) > w * 0.5 - 1.7) continue; // keep inside inner wall face
+        stairX = cand;
+        if (corridorClearAt(cand)) break;
+      }
+    }
     // Stairwell cutout rectangle in the 2nd-floor slab (open above steps + small step-off margin)
     const holeX0 = stairX - stairW * 0.5 - 0.2, holeX1 = stairX + stairW * 0.5 + 0.2;
     const holeZ0 = zFirst - stepDepth * 0.5 - 0.2, holeZ1 = zTop + stepDepth * 0.5 + 0.25;
@@ -544,10 +568,19 @@ class MapBuilder {
     // Interior staircase for access to the 2nd floor: climbs from gy to gy+fh (exact 2nd-floor slab top),
     // exiting straight onto the solid slab landing beyond holeZ1.
     if (stairsEnabled) {
-      for (let s = 0; s < stepCount; s++) {
-        const top = gy + stepH * (s + 1);
-        this.addBox('concreteDark', stairX, gy, zFirst + s * stepRun, stairW, top - gy, stepDepth, { material: 'concrete' });
+      // Anchor the bottom riser to actual approach terrain height (terrain is not perfectly flat under every building),
+      // then climb evenly to the exact 2nd-floor slab top (gy + fh).
+      const approachY = this.computeHeight(stairX, zFirst - 1.2);
+      const approachBase = Math.min(approachY, gy);
+      const stepBottom = approachBase - 0.6;
+      const nSteps = 12;
+      const rise = ((gy + fh) - approachBase) / nSteps;
+      for (let s = 0; s < nSteps; s++) {
+        const top = approachBase + rise * (s + 1);
+        const zc = zFirst + s * (zTop - zFirst) / (nSteps - 1);
+        this.addBox('concreteDark', stairX, stepBottom, zc, stairW, top - stepBottom, stepDepth, { material: 'concrete' });
       }
+      this.stairways.push({ x: stairX, zBottom: zFirst - stepDepth * 0.5, zTop: holeZ1, yGround: gy, yTop: gy + fh });
     }
 
     // Interior cover crates / rubble (never spawned on or in front of the staircase)
@@ -562,7 +595,18 @@ class MapBuilder {
     }
   }
 
+  /** True if a prop footprint (cx,cz) with half-extents (hw,hd) intrudes on an interior staircase + approach lane. */
+  isInStairCorridor(x: number, z: number, margin = 1.2): boolean {
+    for (const st of this.stairways) {
+      const x0 = st.x - 1.45 - margin, x1 = st.x + 1.45 + margin;
+      const z0 = st.zBottom - 3.4 - margin * 0.5, z1 = st.zTop + 2.4 + margin * 0.5;
+      if (x > x0 && x < x1 && z > z0 && z < z1) return true;
+    }
+    return false;
+  }
+
   addSandbagLine(cx: number, cz: number, length: number, rotY = 0): void {
+    if (this.isInStairCorridor(cx, cz, 2.0)) return;
     const gy = this.computeHeight(cx, cz);
     this.addBox('sandbag', cx, gy, cz, length, 1.12, 0.75, {
       rotY, material: 'sandbag', penetrable: 0.45,
@@ -570,11 +614,13 @@ class MapBuilder {
   }
 
   addJerseyBarrier(cx: number, cz: number, rotY = 0): void {
+    if (this.isInStairCorridor(cx, cz, 2.0)) return;
     const gy = this.computeHeight(cx, cz);
     this.addBox('concrete', cx, gy, cz, 3.2, 1.08, 0.62, { rotY, material: 'concrete', penetrable: 0 });
   }
 
   addBarrel(cx: number, cz: number, color = 0x8f3d28): void {
+    if (this.isInStairCorridor(cx, cz, 1.0)) return;
     const gy = this.computeHeight(cx, cz);
     const mat = new THREE.Matrix4().makeTranslation(cx, gy + 0.55, cz);
     this.addInstancedItem(
@@ -587,6 +633,7 @@ class MapBuilder {
   }
 
   addWreckCar(cx: number, cz: number, rotY: number, withSmoke: boolean): void {
+    if (this.isInStairCorridor(cx, cz, 3.0)) return;
     const gy = this.computeHeight(cx, cz);
     this.addBox('metalDark', cx, gy, cz, 4.6, 1.1, 2.0, { rotY, material: 'metal' });
     this.addBox('rust', cx - Math.sin(rotY) * 0.2, gy + 1.1, cz - Math.cos(rotY) * 0.2, 2.5, 0.75, 1.8, { rotY, material: 'metal' });
@@ -596,6 +643,7 @@ class MapBuilder {
   }
 
   addTree(cx: number, cz: number, snowy = false): void {
+    if (this.isInStairCorridor(cx, cz, 1.5)) return;
     const gy = this.computeHeight(cx, cz);
     const scale = 0.85 + (Math.abs(Math.sin(cx * 7 + cz)) % 0.5);
     const m = new THREE.Matrix4().compose(new THREE.Vector3(cx, gy, cz), new THREE.Quaternion(), new THREE.Vector3(scale, scale, scale));
@@ -629,6 +677,7 @@ class MapBuilder {
   }
 
   addContainerStack(cx: number, cz: number, levels: number, rot90: boolean, rng: RNG): void {
+    if (this.isInStairCorridor(cx, cz, 4.0)) return;
     const colors = [0x9e3b32, 0x2e608c, 0x3c7852, 0xc2882d, 0x6b747e, 0x8c4f2a, 0x3d8a8c];
     const w = rot90 ? 6.06 : 2.44;
     const d = rot90 ? 2.44 : 6.06;
@@ -999,7 +1048,7 @@ export function buildCityMap(): WorldMapData {
     sectors,
     conquestPoints: cq,
     tdmBounds: { minX: -140, maxX: 140, minZ: -145, maxZ: 145 },
-    vehiclePads, aaSpots, supplySpots, smokeColumns: b.smokeColumns, features2D: b.features2D,
+    vehiclePads, aaSpots, supplySpots, smokeColumns: b.smokeColumns, stairways: b.stairways, features2D: b.features2D,
     flags: [], rangeTargets: [], // flags assembled dynamically per mode to avoid duplicates
     ownedGeometries: b.ownedGeometries, ownedMaterials: b.ownedMaterials, dispose,
   };
@@ -1151,6 +1200,7 @@ export function buildDesertMap(): WorldMapData {
   for (let i = 0; i < 16; i++) {
     const px = (i % 2 === 0 ? -1 : 1) * rng.range(180, 280);
     const pz = rng.range(-260, 260);
+    if (b.isInStairCorridor(px, pz, 5.5)) continue;
     const gy = b.computeHeight(px, pz);
     b.addBox('metalDark', px, gy, pz, 5, 0.8, 3, {});
     b.addBox('rust', px - 1.2, gy + 0.8, pz, 0.5, 6, 0.5, { rotY: 0.2 });
@@ -1174,7 +1224,7 @@ export function buildDesertMap(): WorldMapData {
       new THREE.Vector3(s, s * 0.65, s)
     );
     b.addInstancedItem('rock', () => new THREE.DodecahedronGeometry(1, 0), () => new THREE.MeshStandardMaterial({ color: 0x9d8258, roughness: 1 }), m);
-    if (s > 2.2) b.collision.addCylinder(rx, gy - 0.2, rz, s * 0.7, s * 0.5, { material: 'rock' });
+    if (s > 2.2 && !b.isInStairCorridor(rx, rz, s * 0.8)) b.collision.addCylinder(rx, gy - 0.2, rz, s * 0.7, s * 0.5, { material: 'rock' });
   }
 
   for (const p of [...bp, ...cq]) {
@@ -1214,7 +1264,7 @@ export function buildDesertMap(): WorldMapData {
     bases: [{ x: 0, z: -290, name: '北侧集结营地' }, { x: 0, z: 290, name: '南侧炼化基地' }],
     breakthroughPoints: bp, sectors, conquestPoints: cq,
     tdmBounds: { minX: -125, maxX: 125, minZ: -125, maxZ: 125 },
-    vehiclePads, aaSpots, supplySpots, smokeColumns: b.smokeColumns, features2D: b.features2D,
+    vehiclePads, aaSpots, supplySpots, smokeColumns: b.smokeColumns, stairways: b.stairways, features2D: b.features2D,
     flags: [], rangeTargets: [],
     ownedGeometries: b.ownedGeometries, ownedMaterials: b.ownedMaterials, dispose,
   };
@@ -1388,7 +1438,7 @@ export function buildSnowMap(): WorldMapData {
     bases: [{ x: 0, z: -290, name: '北侧冰封营地' }, { x: 0, z: 290, name: '南侧港口枢纽' }],
     breakthroughPoints: bp, sectors, conquestPoints: cq,
     tdmBounds: { minX: -112, maxX: 118, minZ: -118, maxZ: 118 },
-    vehiclePads, aaSpots, supplySpots, smokeColumns: b.smokeColumns, features2D: b.features2D,
+    vehiclePads, aaSpots, supplySpots, smokeColumns: b.smokeColumns, stairways: b.stairways, features2D: b.features2D,
     flags: [], rangeTargets: [],
     ownedGeometries: b.ownedGeometries, ownedMaterials: b.ownedMaterials, dispose,
   };
@@ -1515,7 +1565,7 @@ export function buildRangeMap(): WorldMapData {
     bases: [{ x: 0, z: 0, name: '射击位' }, { x: 0, z: -235, name: '远端靶壕' }],
     breakthroughPoints: [], sectors: [], conquestPoints: [],
     tdmBounds: { minX: -36, maxX: 36, minZ: -240, maxZ: 10 },
-    vehiclePads: [], aaSpots: [], supplySpots: [], smokeColumns: [], features2D: b.features2D,
+    vehiclePads: [], aaSpots: [], supplySpots: [], smokeColumns: [], stairways: [], features2D: b.features2D,
     flags: [], rangeTargets: rt,
     ownedGeometries: b.ownedGeometries, ownedMaterials: b.ownedMaterials, dispose,
   };

@@ -219,8 +219,9 @@ export class SoldierMesh {
     const speedFactor = Math.min(1.4, speed2D / 5);
     this.walkPhase += dt * speed2D * 2.1;
     const swing = Math.sin(this.walkPhase) * 0.65 * Math.min(1, speedFactor) * (prone ? 0.25 : 1);
-    this.leftLeg.rotation.x = swing;
-    this.rightLeg.rotation.x = -swing;
+    // Crouch bends legs forward so boots stay on the ground instead of sinking below the lowered body pivot.
+    this.leftLeg.rotation.x = swing + crouch * 0.95;
+    this.rightLeg.rotation.x = -swing + crouch * 0.75;
 
     // Aiming arm pose: R_x(+angle) swings hanging arms (-Y) forward toward -Z.
     // rotation.z positive brings left arm inward (+X); negative brings right arm inward (-X).
@@ -241,7 +242,7 @@ export class SoldierMesh {
     }
 
     // Gun mount pitch & sprint tilt (compensate body pitch so muzzle follows world aim pitch)
-    this.gunMount.position.y = prone ? 1.32 : crouch ? 0.96 : 1.24;
+    this.gunMount.position.y = prone ? 1.32 : crouch ? 1.16 : 1.24;
     this.gunMount.rotation.set(pitch - this.body.rotation.x, 0, 0);
     if (isSprinting) {
       this.gunMount.rotation.x += 0.32;

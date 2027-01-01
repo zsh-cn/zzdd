@@ -36,7 +36,7 @@ const MAX_VEHICLE_ENGAGERS = 2; // cap simultaneous AI anti-armor attackers per 
 const MAX_INFANTRY_ENGAGERS = 2; // max bots deliberately shooting the same infantryman; extras pick another visible target or maneuver
 const AI_GL_ARMOR_RANGE = 42;
 const AI_M82_ARMOR_RANGE = 105;
-const AI_AT_AIR_RANGE = 124; // unguided PF-98 effective max range against aircraft (3D distance; < 140m ground cap)
+const AI_AT_AIR_RANGE = 95; // unguided PF-98 effective max range against aircraft (3D distance)
 const AI_AT_RIFLE_MIN_VEH_DMG = 25; // only true .50 anti-materiel rifles (Barrett 48), not AWM (14) / Mosin (12)
 const COS_FOV_HALF = Math.cos(58 * DEG2RAD); // ~116° FOV cone
 const COS_VEHICLE_FOV = Math.cos(78 * DEG2RAD); // vehicles are loud/large: wider awareness cone
@@ -192,7 +192,7 @@ export class BotBrainSystem {
         : Math.hypot(vehTarget.pos.x - bot.pos.x, vehTarget.pos.z - bot.pos.z)) : Infinity;
       const canRocket = hasRocketAmmo && effDistVeh <= (vehTarget?.isAircraft ? AI_AT_AIR_RANGE : rocketRange);
       const canGlArmor = hasGlAmmo && !!vehTarget && !vehTarget.isAircraft && effDistVeh < AI_GL_ARMOR_RANGE;
-      const isSupportCat = bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR';
+      const isSupportCat = bot.primaryStats.vehicleDamage < 12 && (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR');
       const smallArmsAirRange = vehTarget?.isAircraft && isSupportCat ? 82 : 28;
       const canSmallArmsArmor = primaryVehDmg >= AI_AT_RIFLE_MIN_VEH_DMG ? effDistVeh <= AI_M82_ARMOR_RANGE : effDistVeh < smallArmsAirRange;
       const vehiclePreferred = !!vehTarget && (canRocket || canGlArmor || canSmallArmsArmor)
@@ -1032,7 +1032,7 @@ export class BotBrainSystem {
           if (dist > AI_AT_AIR_RANGE) continue;
         } else if (bot.primaryStats.vehicleDamage >= AI_AT_RIFLE_MIN_VEH_DMG) {
           if (dist > AI_M82_ARMOR_RANGE) continue;
-        } else if (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR') {
+        } else if (bot.primaryStats.vehicleDamage < 12 && (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR')) {
           if (dist > 85) continue;
         } else if (dist > 28) {
           continue;
@@ -1182,7 +1182,7 @@ export class BotBrainSystem {
     const isAir = veh.isAircraft;
     if (bot.classId === 'engineer' && (bot.specialLoaded > 0 || bot.specialAmmoPool > 0)) return dist < (isAir ? AI_AT_AIR_RANGE : 128);
     if (bot.primaryStats.vehicleDamage >= AI_AT_RIFLE_MIN_VEH_DMG) return dist < AI_M82_ARMOR_RANGE;
-    if (isAir && (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR')) return dist < 82;
+    if (isAir && bot.primaryStats.vehicleDamage < 12 && (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR')) return dist < 82;
     return dist < 28;
   }
 

@@ -1548,8 +1548,8 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     if (veh.isAircraft) {
       // Helicopter IR flares + smoke screen: breaks SAM locks and blocks AI line of sight
       if (veh.smokeCooldown > 0) return;
-      veh.smokeCooldown = 12; // 3.4s active window on 12s cooldown (~28% uptime, SAMs & AT can counter between flares)
-      veh.flareTimer = 3.4;
+      veh.smokeCooldown = 9;
+      veh.flareTimer = 4.5;
       for (let i = 0; i < 6; i++) {
         const a = (i / 6) * Math.PI * 2;
         const sx = veh.pos.x + Math.cos(a) * (5 + Math.random() * 4);
@@ -1583,6 +1583,8 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
 
   damageVehicle(veh: Vehicle, dmg: number, attacker: Soldier | null, weaponName: string, hitPos: THREE.Vector3, isExplosive: boolean): void {
     if (!veh.alive) return;
+    // Protected home airspace: player aircraft inside it are immune to AI damage (including stray flak/rocket splash aimed at nearby targets)
+    if (veh.isAircraft && veh.playerControlled && veh.driver?.isPlayer && (!attacker || !attacker.isPlayer) && this.isAircraftInHomeAirspace(veh)) return;
     veh.lastDamageTime = this.now;
     veh.repairRate = 0;
     // Directional armor: front hits on MBT take less damage from non-AT weapons
@@ -1600,20 +1602,19 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     let finalDmg = Math.max(1, dmg * mult);
     // AI-vs-AI aircraft: full-ish damage so AA guns & AT rockets can actually shoot AI helicopters down
     // (previously 0.22x + self-repair made them effectively immortal). AI-vs-AI ground armor after opening window gets modest pacing bonus.
-    if (veh.isAircraft && veh.driver && !veh.driver.isPlayer && (!attacker || !attacker.isPlayer)) {
-      finalDmg *= 0.92;
-    } else if (!veh.isAircraft && veh.driver && !veh.driver.isPlayer && (!attacker || !attacker.isPlayer) && this.now >= 26) {
-      finalDmg *= 1.3;
+    if (!veh.playerControlled && (!attacker || !attacker.isPlayer)) {
+      if (this.now < 30) finalDmg *= 0.28; // opening staging window: AI-vs-AI attrition ramps up after 30s
+      else finalDmg *= veh.isAircraft ? 0.92 : 1.3;
     }
     // Player-driven vehicle survivability vs AI crossfire (applies to ground armor AND helicopters):
     // damage multiplier + per-hit cap + rolling 2s damage budget so high-accuracy sustained focus fire cannot melt the hull instantly.
     if (veh.playerControlled && veh.driver?.isPlayer && (!attacker || !attacker.isPlayer)) {
       finalDmg *= veh.isAircraft ? 0.5 : 0.66;
       if (this.now - veh.aiDmgWindowStart > 2.0) { veh.aiDmgWindowStart = this.now; veh.aiDmgWindowAccum = 0; }
-      const perHitCap = veh.maxHp * (veh.isAircraft ? 0.055 : 0.075);
-      const budget = veh.maxHp * (veh.isAircraft ? 0.1 : 0.135);
+      const perHitCap = veh.isAircraft ? 65 : veh.maxHp * 0.08;
+      const budget = veh.isAircraft ? 110 : veh.maxHp * 0.16;
       finalDmg = Math.min(finalDmg, perHitCap);
-      if (veh.aiDmgWindowAccum >= budget) finalDmg *= 0.16;
+      if (veh.aiDmgWindowAccum >= budget) finalDmg *= veh.isAircraft ? 0.15 : 0.07;
       veh.aiDmgWindowAccum += finalDmg;
     }
     veh.hp -= finalDmg;
@@ -2157,7 +2158,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     if (dx * dx + dz * dz >= this.HELI_HOME_AIRSPACE_RADIUS * this.HELI_HOME_AIRSPACE_RADIUS) return false;
     // AI pilots are protected only during the opening takeoff window; afterwards they are fair game so they don't fly forever.
     if (veh.playerControlled) return this.now - veh.lastWeaponFireTime >= this.HELI_HOME_FIRE_GRACE;
-    return this.now < 26;
+    return this.now < 34;
   }
 
   isBotVehicleTargetProtected(veh: Vehicle, _bot: Soldier, distToBot: number): boolean {
@@ -2165,10 +2166,10 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     // Anti-spawncamp shield for armor sitting near its own deployment pad/base:
     // AI can still fight vehicles that push out to the front, and can close-ambush (<46m) inside the pad area.
     const padDist = Math.hypot(veh.pos.x - veh.pad.x, veh.pos.z - veh.pad.z);
-    const protectedRadius = this.now < 25 ? 95 : 72;
+    const protectedRadius = this.now < 32 ? 95 : 72;
     if (padDist < protectedRadius && distToBot > 46) return true;
-    // First 14 seconds: no cross-map bot AT launches at freshly spawned armor in its deployment belt.
-    if (this.now < 14 && padDist < 110) return true;
+    // First 16 seconds: no cross-map bot AT launches at freshly spawned armor in its deployment belt.
+    if (this.now < 16 && padDist < 110) return true;
     return false;
   }
 
@@ -2225,10 +2226,10 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       // 1) Crew hull self-repair: requires slowing down and avoiding damage (longer delay for non-engineers).
       if (v.driver) {
         const aiAircraft = v.isAircraft && !v.driver.isPlayer;
-        const passiveDelay = engDriver && !aiAircraft ? 3.0 : aiAircraft ? 7.5 : v.isAircraft ? 4.2 : 5.0;
-        const passiveRate = aiAircraft ? v.maxHp * 0.013 : engDriver ? 60 : v.maxHp * 0.04;
+        const passiveDelay = engDriver && !aiAircraft ? 3.0 : aiAircraft ? 11.0 : v.isAircraft ? 4.2 : 5.0;
+        const passiveRate = aiAircraft ? v.maxHp * 0.006 : engDriver ? 60 : v.maxHp * 0.04;
         // Aircraft restore hull integrity once clear of fire even at cruising speed (cannot hover-park mid-combat like a tank).
-        if (sinceHit >= passiveDelay && (v.isAircraft || Math.abs(v.speed) < 6)) {
+        if (!aiAircraft && sinceHit >= passiveDelay && (v.isAircraft || Math.abs(v.speed) < 6)) {
           totalRate += passiveRate;
           if (v.driver.isPlayer) playerRate += passiveRate;
         }
@@ -3127,6 +3128,8 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
         continue;
       }
 
+      if (v.isAircraft && this.isAircraftInHomeAirspace(v)) v.lastInHomeAirspaceTime = this.now;
+
       // Helicopter rotor wash / airframe buffeting dust at low altitude when hovering
       if (v.isAircraft && !v.playerControlled && v.pos.y - this.map.heightAt(v.pos.x, v.pos.z) < 8 && Math.random() < dt * 3) {
         this.fx.impactSparks(v.pos.x + (Math.random() - 0.5) * 5, this.map.heightAt(v.pos.x, v.pos.z) + 0.3, v.pos.z + (Math.random() - 0.5) * 5, 0, 0.4, 0, 'dirt');
@@ -3136,6 +3139,12 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       if (v.playerControlled) {
         v.syncMesh(dt, this.now);
         continue;
+      }
+
+      // Drop dangling driver references when a bot was dismounted/teleported without clearing veh.driver
+      if (v.driver && v.driver.vehicle !== v) {
+        if (v.driver.aiDriverVehicle === v) v.driver.aiDriverVehicle = null;
+        v.driver = null;
       }
 
       // Auto-recrew AI patrol vehicles (and idle fixed AA guns) that respawned or lost their driver
@@ -3153,34 +3162,59 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     }
   }
 
+  private crewReinforceCount = 0;
+  private crewBotSeq = 1;
+
   private recrewPatrolVehicle(veh: Vehicle): void {
     if (!veh.alive || veh.driver) return;
+    const maxR = veh.isStatic ? 85 : 125;
     const isRepairingAlly = (b: Soldier) => this.vehicles.some((fv) => fv.alive && fv.team === b.team && fv.hp < fv.maxHp && Math.hypot(fv.pos.x - b.pos.x, fv.pos.z - b.pos.z) < 9);
-    // Never yank a bot out of an active infantry/anti-armor fight just to fill an empty driver seat.
+    // Never yank a bot out of an active infantry/anti-armor fight or another vehicle seat to fill an empty seat.
     const isEngagedInCombat = (b: Soldier) => {
       const engaged = (b.bot?.targetEnemyId ?? -1) >= 0 || (b.bot?.targetVehicleId ?? -1) >= 0;
       return engaged || (b.alive && b.lastDamagers.size > 0 && this.now - b.lastDamageTime < 4);
     };
-    const allCandidates = this.bots
-      .filter((b) => b.alive && !b.vehicle && b.team === veh.team && !isRepairingAlly(b))
+    const candidates = this.bots
+      .filter((b) => b.alive && !b.vehicle && !b.aiDriverVehicle && b.team === veh.team
+        && !isRepairingAlly(b) && !isEngagedInCombat(b)
+        && Math.hypot(b.pos.x - veh.pos.x, b.pos.z - veh.pos.z) <= maxR)
       .sort((a, b) => Math.hypot(a.pos.x - veh.pos.x, a.pos.z - veh.pos.z) - Math.hypot(b.pos.x - veh.pos.x, b.pos.z - veh.pos.z));
-    const calm = allCandidates.filter((b) => !isEngagedInCombat(b));
-    const pool = calm.length > 0 ? calm : allCandidates; // prefer non-engaged bots, never leave AI patrol armor driverless
-    const crew = pool.find((b) => b.classId === 'engineer') ?? pool[0];
-    if (!crew) return;
-    // Crew spawns/relays into the driver seat directly (radio-dispatched driver) so frontline-spawned bots don't leave tanks idle forever.
-    if (Math.hypot(crew.pos.x - veh.pos.x, crew.pos.z - veh.pos.z) > 28 && crew.bot) {
-      crew.bot.path = []; crew.bot.repathTimer = 1;
+    const crew = candidates.find((b) => b.classId === 'engineer') ?? candidates[0];
+    if (crew) {
+      crew.vehicle = veh;
+      crew.aiDriverVehicle = veh;
+      if (crew.bot) { crew.bot.targetEnemyId = -1; crew.bot.targetVehicleId = -1; }
+      crew.slotIndex = 0;
+      if (crew.mesh) crew.mesh.root.visible = false;
+      veh.driver = crew;
+      veh.team = crew.team;
+      veh.playerControlled = false;
+      veh.weaponMode = 0;
+      return;
     }
-    crew.vehicle = veh;
-    crew.aiDriverVehicle = veh;
-    if (crew.bot) { crew.bot.targetEnemyId = -1; crew.bot.targetVehicleId = -1; }
-    crew.slotIndex = 0;
-    if (crew.mesh) crew.mesh.root.visible = false;
-    veh.driver = crew;
-    veh.team = crew.team;
-    veh.playerControlled = false;
-    veh.weaponMode = 0;
+    // No nearby unengaged infantry available: dispatch a dedicated armored-crew reinforcement from base into the seat
+    // (bounded per match; only for AI patrol vehicles after opening deployment) so AI tanks never sit driverless at the front.
+    if (!veh.isStatic && veh.aiPatrol && this.now > 8 && this.crewReinforceCount < 14) {
+      const pBuild = this.pickBotWeapon('engineer', 1000 + this.crewBotSeq * 7);
+      const sBuild = this.loadouts.engineer.secondary;
+      const id = 9000 + this.crewBotSeq++;
+      const name = `车组-${String(this.crewReinforceCount + 1).padStart(2, '0')}`;
+      const bot = new Soldier(id, name, veh.team, 'engineer', false, pBuild, sBuild);
+      bot.initBotData();
+      bot.createMesh(this.scene);
+      const cx = veh.pos.x + Math.cos(veh.id) * 8, cz = veh.pos.z + Math.sin(veh.id) * 8;
+      bot.spawnAt(cx, this.map.heightAt(cx, cz), cz, veh.yaw, this.now);
+      bot.mesh!.root.visible = false;
+      bot.vehicle = veh;
+      bot.aiDriverVehicle = veh;
+      this.soldiers.push(bot);
+      this.bots.push(bot);
+      this.crewReinforceCount++;
+      veh.driver = bot;
+      veh.team = bot.team;
+      veh.playerControlled = false;
+      veh.weaponMode = 0;
+    }
   }
 
   /** AI attack helicopter pilot: orbits contested objectives at safe AGL, engages ground armor/infantry and enemy helis. */
@@ -3216,6 +3250,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       const tx = b.cx, ty = (b.cyMin + b.cyMax) * 0.5, tz = b.cz;
       const d = Math.hypot(tx - veh.pos.x, tz - veh.pos.z);
       if (!ev.isAircraft && d < bestVehD) {
+        if (this.isBotVehicleTargetProtected(ev, veh.driver ?? this.player, d)) continue;
         if (col.hasLineOfSight(veh.pos.x, eyeY, veh.pos.z, tx, ty, tz) && !this.fx.isSmokeBlockingLOS(veh.pos.x, eyeY, veh.pos.z, tx, ty, tz)) {
           bestVehD = d; targetVeh = ev;
         }
@@ -3235,13 +3270,13 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       }
     }
 
-    // Orbit flight around objective; damaged heli (below 62% HP) pulls back toward its own helipad and climbs to repair
-    const lowHp = veh.hp < veh.maxHp * 0.62;
+    // Orbit flight around objective; damaged heli (<50% HP) pulls back modestly (stays in contested airspace, no deep-rear heal loop)
+    const lowHp = veh.hp < veh.maxHp * 0.5;
     const orbitDir = veh.id % 2 === 0 ? 1 : -1;
     const ang = this.now * 0.17 * orbitDir + veh.aiOrbitPhase;
-    const centerX = lowHp ? lerp(goalX, veh.pad.x, 0.65) : goalX;
-    const centerZ = lowHp ? lerp(goalZ, veh.pad.z, 0.65) : goalZ;
-    const orbitR = lowHp ? 48 : 92;
+    const centerX = lowHp ? lerp(goalX, veh.pad.x, 0.3) : goalX;
+    const centerZ = lowHp ? lerp(goalZ, veh.pad.z, 0.3) : goalZ;
+    const orbitR = lowHp ? 56 : 92;
     const wx = clamp(centerX + Math.cos(ang) * orbitR, -275, 275);
     const wz = clamp(centerZ + Math.sin(ang) * orbitR, -275, 275);
 
@@ -3280,9 +3315,12 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
 
     veh.integrateFlight(dt, col, fwdIn, strafeRight, vertIn, targetYaw);
 
-    // Flares & countermeasure smoke: proactively spoof incoming SAMs, or disperse fire below half health
-    const samIncoming = this.projectiles.active.some((pr) => pr.kind === 'sam' && pr.homingTargetId === veh.id && pr.age > 0.25);
-    if ((samIncoming || (veh.hp < veh.maxHp * 0.5 && this.now - veh.lastDamageTime < 3)) && veh.smokeCooldown <= 0) {
+    // Flares & countermeasure smoke: deploy only when a SAM is genuinely closing in (not instant reaction at launch)
+    const samIncoming = this.projectiles.active.some((pr) => {
+      if (pr.kind !== 'sam' || pr.homingTargetId !== veh.id || pr.age < 1.25) return false;
+      return Math.hypot(pr.pos.x - veh.pos.x, pr.pos.y - veh.pos.y, pr.pos.z - veh.pos.z) < 95;
+    });
+    if ((samIncoming || (veh.hp < veh.maxHp * 0.38 && this.now - veh.lastDamageTime < 2.5)) && veh.smokeCooldown <= 0) {
       this.deployVehicleSmoke(veh, false);
     }
 
@@ -3379,13 +3417,17 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     let airTarget: Vehicle | null = null;
     // Effective AA envelope (230m fixed / 250m SPAA): rear-base AA defends its own airspace bubble instead of
     // shelling mid-map objectives from deep rear positions. At most one AI AA gun may engage a player aircraft at once.
-    let airD = veh.type === 'aa_gun' ? 230 : 250;
+    let airD = veh.type === 'aa_gun' ? 360 : 340; // AI helicopters orbit far objectives; fixed AA must cover mid-map airspace
     for (const ev of this.vehicles) {
       if (!ev.alive || !ev.isAircraft || ev.team === veh.team || this.isAircraftInHomeAirspace(ev)) continue;
       const b = ev.getAABB();
       const ty = (b.cyMin + b.cyMax) * 0.5;
       const d3 = Math.hypot(b.cx - eyeX, ty - eyeY, b.cz - eyeZ);
-      if (d3 >= airD) continue;
+      const maxEngage = ev.playerControlled ? (veh.type === 'aa_gun' ? 230 : 250) : airD;
+      if (d3 >= maxEngage) continue;
+      // Fire discipline: don't shell non-player aircraft hovering right next to a protected player heli in home airspace (flak splash spillover)
+      if (!ev.playerControlled && this.vehicles.some((pv) => pv.isAircraft && pv.playerControlled && pv.alive && this.isAircraftInHomeAirspace(pv)
+        && Math.hypot(pv.pos.x - ev.pos.x, pv.pos.y - ev.pos.y, pv.pos.z - ev.pos.z) < 24)) continue;
       if (ev.playerControlled && this.hasCloserAAGunnerFor(ev, veh, eyeX, eyeY, eyeZ, d3)) continue;
       if (col.hasLineOfSight(eyeX, eyeY, eyeZ, b.cx, ty, b.cz) && !this.fx.isSmokeBlockingLOS(eyeX, eyeY, eyeZ, b.cx, ty, b.cz)) {
         airD = d3; airTarget = ev;
@@ -3441,7 +3483,9 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       const barrelDir = veh.turretForwardDir(new THREE.Vector3());
       const err = barrelDir.angleTo(shootDir);
 
-      if (veh.aiBurstPause <= 0 && veh.mainReload <= 0 && err < 0.05) {
+      // IFF deconfliction: brief hold before AI AA opens fire on an aircraft that just left protected home airspace
+      const iffHold = airTarget.playerControlled && (this.now - airTarget.lastInHomeAirspaceTime) < this.HELI_HOME_FIRE_GRACE + 0.9;
+      if (!iffHold && veh.aiBurstPause <= 0 && veh.mainReload <= 0 && err < 0.05) {
         if (veh.aiBurstLeft <= 0) veh.aiBurstLeft = airTarget.playerControlled ? (veh.type === 'aa' ? 6 : 3) : (veh.type === 'aa' ? 9 : 5);
         if (col.hasLineOfSight(muzzle.x, muzzle.y, muzzle.z, tx, ty, tz) && veh.consumeMainShot()) {
           const attId = veh.driver?.id ?? -1, attName = veh.driver?.name ?? '防空炮手';
@@ -3467,17 +3511,18 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       }
 
       // AI homing SAM launch with generous cooldown (counterable with C flares / cover)
-      const samRange = veh.type === 'aa_gun' ? 235 : 245;
-      if (veh.aiMissileCooldown <= 0 && airD < samRange && airTarget.flareTimer <= 0) {
+      const samRange = airTarget.playerControlled ? (veh.type === 'aa_gun' ? 235 : 245) : (veh.type === 'aa_gun' ? 340 : 320);
+      if (!iffHold && veh.aiMissileCooldown <= 0 && airD < samRange && airTarget.flareTimer <= 0) {
         const tDir = new THREE.Vector3(tx - muzzle.x, ty - muzzle.y, tz - muzzle.z).normalize();
         if (barrelDir.angleTo(tDir) < 0.55 && col.hasLineOfSight(muzzle.x, muzzle.y, muzzle.z, tx, ty, tz)) {
           const pod = veh.getPodWorldPos(new THREE.Vector3(), true);
           const attId = veh.driver?.id ?? -1, attName = veh.driver?.name ?? '防空炮手';
           const iv = new THREE.Vector3(tx, ty + 6, tz).sub(pod).normalize().multiplyScalar(125);
-          this.projectiles.spawn('sam', pod.x, pod.y, pod.z, iv.x, iv.y, iv.z, veh.team, attId, attName, 0.32, airTarget.id);
+          const samScale = airTarget.playerControlled ? 0.32 : 0.82; // lethal enough vs AI helis so they don't orbit forever
+          this.projectiles.spawn('sam', pod.x, pod.y, pod.z, iv.x, iv.y, iv.z, veh.team, attId, attName, samScale, airTarget.id);
           audio.playRocketLaunch(pod);
           this.fx.muzzleFlash(pod, iv.clone().normalize(), false);
-          veh.aiMissileCooldown = airTarget.playerControlled ? 22 + (veh.id % 5) : 14 + (veh.id % 5);
+          veh.aiMissileCooldown = airTarget.playerControlled ? 22 + (veh.id % 5) : 12 + (veh.id % 5);
           if (airTarget.playerControlled || this.player.vehicle === airTarget) {
             this.onToast?.('警告：敌方高射阵地发射防空导弹！按 C 投放热诱弹规避！', 'warn');
           }
@@ -3549,9 +3594,8 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     if (!mode) return;
 
     // Re-crew parked respawned patrol vehicle if an enemy team bot nearby & originally AI vehicle (skip; keep parked vehicles for player!)
-    if (!veh.driver || veh.driver.isPlayer || !veh.driver.alive) {
-      if (veh.driver && !veh.driver.alive) veh.driver = null;
-      // Only auto-crew vehicles that are marked aiAutoCrew (initial AI patrol vehicles after respawn): keep simple, no auto-crew
+    if (!veh.driver || veh.driver.isPlayer || !veh.driver.alive || veh.driver.vehicle !== veh) {
+      if (veh.driver && (!veh.driver.alive || (!veh.driver.isPlayer && veh.driver.vehicle !== veh))) veh.driver = null;
       return;
     }
 
@@ -3775,9 +3819,10 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     let bestVehD = 320;
     for (const ev of this.vehicles) {
       if (!ev.alive || ev.isAircraft || ev.team === veh.team) continue;
-      // Opening protection for AI-piloted enemy armor near its deployment pad (first 26s)
-      if (this.now < 26 && !ev.playerControlled && Math.hypot(ev.pos.x - ev.pad.x, ev.pos.z - ev.pad.z) < 100) continue;
-      const d = Math.hypot(ev.pos.x - veh.pos.x, ev.pos.z - veh.pos.z) * (ev.isStatic ? 1.7 : 1);
+      const rawD = Math.hypot(ev.pos.x - veh.pos.x, ev.pos.z - veh.pos.z);
+      // Same spawn/base anti-spawncamp protection for AI vehicle gunners as for infantry AT launchers
+      if (this.isBotVehicleTargetProtected(ev, veh.driver ?? this.player, rawD)) continue;
+      const d = rawD * (ev.isStatic ? 1.7 : 1);
       if (d < bestVehD && !this.fx.isSmokeBlockingLOS(veh.pos.x, turretEyeY, veh.pos.z, ev.pos.x, ev.pos.y + 1.6, ev.pos.z)
         && this.map.collision.hasLineOfSight(veh.pos.x, turretEyeY, veh.pos.z, ev.pos.x, ev.pos.y + 1.6, ev.pos.z)) {
         bestVehD = d; targetVeh = ev;

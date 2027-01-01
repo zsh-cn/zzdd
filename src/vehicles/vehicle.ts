@@ -49,6 +49,7 @@ export class Vehicle {
   lastDamageTime = -100; // game time when last hit, used for out-of-combat repair lockouts
   repairRate = 0; // current hull HP/s being restored (for HUD & diagnostics)
   lastWeaponFireTime = -100; // game time of last offensive weapon shot (pauses home airspace protection)
+  lastInHomeAirspaceTime = -100; // last game time the aircraft was inside protected home airspace (IFF delay for AI AA)
   aaThreatUntil = 0; // HUD warning window while an enemy AI AA gunner is tracking this aircraft
   aaThreatDist = 0; // distance to the AA threat for HUD display
   aiDmgWindowStart = -10; // rolling 2s window for attenuating saturated AI crossfire on player helicopter
@@ -217,6 +218,7 @@ export class Vehicle {
     this.lastDamageTime = -100;
     this.repairRate = 0;
     this.lastWeaponFireTime = -100;
+    this.lastInHomeAirspaceTime = -100;
     this.aaThreatUntil = 0;
     this.aaThreatDist = 0;
     this.aiDmgWindowStart = -10;

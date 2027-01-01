@@ -206,10 +206,18 @@ function idbWrite(profile: MeritProfile): Promise<void> {
   }));
 }
 
+let idbQueue: Promise<void> = Promise.resolve();
+
 function persist(profile: MeritProfile): void {
   cache = profile;
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(profile)); } catch { /* ignore quota */ }
-  idbWrite(profile).catch(() => {});
+  // Serialize IndexedDB writes so rapid successive updates never overlap transactions on fresh connections.
+  idbQueue = idbQueue.then(() => idbWrite(profile)).catch(() => {});
+}
+
+/** Resolves once all queued IndexedDB writes have committed. */
+export function flushMeritWrites(): Promise<void> {
+  return idbQueue;
 }
 
 let initPromise: Promise<MeritProfile> | null = null;

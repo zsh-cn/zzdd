@@ -17,7 +17,7 @@ import { GunsmithUI } from './ui/gunsmithUI';
 import { HUD } from './ui/hud';
 import { ScoreboardUI } from './ui/scoreboard';
 import { EndScreenUI } from './ui/endScreen';
-import { initMeritStore, onMeritChange, awardMeritForMatch, getMeritProfile } from './core/merit';
+import { initMeritStore, onMeritChange, awardMeritForMatch, getMeritProfile, flushMeritWrites } from './core/merit';
 import type { MeritMatchSummary } from './core/merit';
 
 type AppMode = 'menu' | 'gunsmith' | 'deploy' | 'playing' | 'range' | 'ended';
@@ -620,6 +620,8 @@ class WarZoneApp {
       setDebugLock: (v: boolean) => { this.input.debugLock = v; },
       simulateMouseLook: (dx: number, dy: number) => { this.input.deltaX += dx; this.input.deltaY += dy; },
       getMerit: () => getMeritProfile(),
+      flushMerit: () => flushMeritWrites(),
+      audio,
     };
   }
 }
