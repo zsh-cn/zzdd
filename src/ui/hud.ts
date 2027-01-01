@@ -440,9 +440,21 @@ export class HUD {
       const v = p.vehicle;
       if (v.isAircraft) {
         const incoming = session.projectiles.active.some((pr) => pr.kind === 'sam' && pr.homingTargetId === v.id);
+        const dxPad = v.pos.x - v.pad.x, dzPad = v.pos.z - v.pad.z;
+        const rHome = session.HELI_HOME_AIRSPACE_RADIUS;
+        const inHomeZone = dxPad * dxPad + dzPad * dzPad < rHome * rHome;
         if (incoming) {
           albText = `⚠ 防空导弹来袭！按 [C] 投放热诱弹 ${v.smokeCooldown > 0 ? `(${v.smokeCooldown.toFixed(0)}s冷却)` : ''} ⚠`;
           albColor = Math.floor(performance.now() / 200) % 2 === 0 ? '#ff4d2e' : '#fca5a5';
+        } else if (session.isAircraftInHomeAirspace(v)) {
+          albText = '◆ 己方基地空域保护中（开火或飞出保护圈后解除）';
+          albColor = '#38bdf8';
+        } else if (inHomeZone) {
+          albText = `◇ 基地空域保护暂歇 · 停火 ${session.HELI_HOME_FIRE_GRACE} 秒后恢复`;
+          albColor = '#fde68a';
+        } else if (v.aaThreatUntil > session.now) {
+          albText = `⚠ 被敌方防空阵地瞄准（约 ${Math.round(v.aaThreatDist)}m）— 机动规避 / 按 [C] 热诱弹`;
+          albColor = Math.floor(performance.now() / 400) % 2 === 0 ? '#fbbf24' : '#fde68a';
         }
       } else if ((v.type === 'aa' || v.type === 'aa_gun') && v.weaponMode === 1) {
         if (v.lockedTargetId !== null) {

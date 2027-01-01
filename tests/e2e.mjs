@@ -1565,6 +1565,123 @@ try {
   await page.screenshot({ path: path.join(shotsDir, '09_heli_airborne.png') });
   await page.evaluate(() => { const s = window.__WZ.getSession(); if (s.player.vehicle) s.tryInteractVehicle(); });
 
+  // Regression: player helicopter must not be destroyed before reaching combat (safe base takeoff + bounded AI AA lethality).
+  const heliSurvival = await page.evaluate(() => {
+    const out = {};
+    window.__WZ.startMatch({ modeId: 'conquest', mapId: 'city', playerTeam: 0 });
+    const s = window.__WZ.getSession();
+    s.paused = false;
+    const p = s.player;
+    s.state = 'playing'; p.alive = true; p.hp = 100; p.deployProtectUntil = s.now + 9999;
+    const myHeli = s.vehicles.find((v) => v.team === 0 && v.type === 'heli' && !v.aiPatrol);
+    const enemyAA = s.vehicles.find((v) => v.team !== 0 && v.type === 'aa_gun' && v.alive && v.driver && !v.driver.isPlayer);
+    p.vehicle = myHeli; myHeli.driver = p; myHeli.playerControlled = true;
+
+    // 1) Park/hover inside home airspace with an enemy AI AA gun nearby: AI AA and AI bots must hold fire.
+    const homeY = s.map.heightAt(myHeli.pad.x, myHeli.pad.z);
+    myHeli.pos.set(myHeli.pad.x, homeY + 24, myHeli.pad.z);
+    myHeli.lastWeaponFireTime = -100; myHeli.hp = myHeli.maxHp; myHeli.alive = true;
+    const col = s.map.collision;
+    // Find a nearby AA placement with clear LOS to the hovering heli so "no damage" is truly due to home protection.
+    let placedAA = false;
+    for (const r of [110, 135, 160]) {
+      for (let k = 0; k < 16; k++) {
+        const a = (k / 16) * Math.PI * 2;
+        const ax = myHeli.pad.x + Math.cos(a) * r, az = myHeli.pad.z + Math.sin(a) * r;
+        if (Math.abs(ax) > 305 || Math.abs(az) > 305) continue;
+        const ay = s.map.heightAt(ax, az);
+        if (col.isPointInsideSolid(ax, ay + 2, az)) continue;
+        enemyAA.pos.set(ax, ay, az); enemyAA.turretYaw = 0; enemyAA.turretPitch = 0.4;
+        enemyAA.mesh.root.position.copy(enemyAA.pos); enemyAA.mesh.root.updateMatrixWorld(true);
+        const tPos = enemyAA.getTurretWorldPos(new (myHeli.pos.constructor)());
+        const b = myHeli.getAABB();
+        if (col.hasLineOfSight(tPos.x, tPos.y + 0.4, tPos.z, b.cx, (b.cyMin + b.cyMax) * 0.5, b.cz)) { placedAA = true; break; }
+      }
+      if (placedAA) break;
+    }
+    enemyAA.aiMissileCooldown = 0; enemyAA.aiBurstPause = 0; enemyAA.mainReload = 0;
+    const aaHomeDist = Math.hypot(enemyAA.pos.x - myHeli.pos.x, enemyAA.pos.z - myHeli.pos.z);
+    for (let i = 0; i < 30 * 6; i++) s.update(1 / 30, null, true);
+    out.home = {
+      placedAA, aaHomeDist: Math.round(aaHomeDist), protectedNow: s.isAircraftInHomeAirspace(myHeli),
+      hpAfter6s: Math.round(myHeli.hp), maxHp: myHeli.maxHp,
+      aaTargetedPlayer: myHeli.aaThreatUntil > s.now,
+      botProtected: s.isBotVehicleTargetProtected(myHeli, s.bots.find((b) => b.team !== 0), 60),
+    };
+
+    // 2) Firing inside home airspace suspends protection; 3s ceasefire restores it.
+    myHeli.weaponMode = 0; myHeli.mainCooldown = 0; myHeli.mainReload = 0; myHeli.beltAmmo = myHeli.beltMax;
+    s.firePlayerWeapon();
+    out.protectionAfterFire = s.isAircraftInHomeAirspace(myHeli);
+    myHeli.hp = myHeli.maxHp;
+    for (let i = 0; i < 30 * (s.HELI_HOME_FIRE_GRACE + 0.4); i++) s.update(1 / 30, null, true);
+    out.protectionRestoredAfterGrace = s.isAircraftInHomeAirspace(myHeli) && myHeli.hp === myHeli.maxHp;
+
+    // 3) Outside home airspace at ~200m with clear LOS, AI AA still engages (deterrence intact + warning flag + survives initial window).
+    let pairFound = false;
+    for (const r of [190, 210]) {
+      for (let k = 0; k < 32 && !pairFound; k++) {
+        const a = (k / 32) * Math.PI * 2;
+        const hx = Math.cos(a) * 40, hz = -20 + Math.sin(a) * 30;
+        const ax = hx + Math.cos(a) * r, az = hz + Math.sin(a) * r;
+        const hy = s.map.heightAt(hx, hz), ay = s.map.heightAt(ax, az);
+        if (col.isPointInsideSolid(ax, ay + 2, az) || col.isPointInsideSolid(hx, hy + 1, hz)) continue;
+        enemyAA.pos.set(ax, ay, az); enemyAA.mesh.root.position.copy(enemyAA.pos); enemyAA.mesh.root.updateMatrixWorld(true);
+        myHeli.pos.set(hx, hy + 30, hz); myHeli.velAir.set(0, 0, 0); myHeli.vel3D.set(0, 0, 0); myHeli.speed = 0;
+        myHeli.lastWeaponFireTime = -100; myHeli.hp = myHeli.maxHp; myHeli.flareTimer = 0;
+        const tPos = enemyAA.getTurretWorldPos(new (myHeli.pos.constructor)());
+        const b = myHeli.getAABB();
+        if (col.hasLineOfSight(tPos.x, tPos.y + 0.4, tPos.z, b.cx, (b.cyMin + b.cyMax) * 0.5, b.cz)) pairFound = true;
+      }
+      if (pairFound) break;
+    }
+    enemyAA.aiMissileCooldown = 0; enemyAA.aiBurstPause = 0; enemyAA.mainReload = 0; enemyAA.beltAmmo = enemyAA.beltMax;
+    let sawThreatWarn = false;
+    for (let i = 0; i < 30 * 8; i++) {
+      s.update(1 / 30, null, true);
+      if (myHeli.aaThreatUntil > s.now) sawThreatWarn = true;
+      if (!myHeli.alive) break;
+    }
+    out.combatAA = { pairFound, hpAfter8s: Math.round(myHeli.hp), maxHp: myHeli.maxHp, alive: myHeli.alive, sawThreatWarn, homeProtected: s.isAircraftInHomeAirspace(myHeli) };
+
+    // 4) Damage scaling: AI attacker deals reduced damage to player-piloted heli; player-fired AA keeps full lethality.
+    const enemyBot = s.bots.find((b) => b.team !== 0 && b.alive) || s.bots.find((b) => b.team !== 0);
+    const centerPos = myHeli.pos.clone();
+    myHeli.hp = myHeli.maxHp; myHeli.alive = true;
+    s.damageVehicle(myHeli, 100, p, '玩家高炮测试', centerPos, true);
+    out.playerFiredDmg = +(myHeli.maxHp - myHeli.hp).toFixed(1);
+    myHeli.hp = myHeli.maxHp;
+    s.damageVehicle(myHeli, 100, enemyBot, 'AI 机炮测试', centerPos, true);
+    out.aiDealtDmgToPlayerHeli = +(myHeli.maxHp - myHeli.hp).toFixed(1);
+
+    // 5) Passive self-repair while flying fast (aircraft exempt from ground vehicle <6 m/s speed gate) and 9s flare cooldown.
+    // Isolate at home helipad airspace (and clear in-flight enemy shells) so nearby infantry crossfire doesn't skew the repair assertion.
+    for (const pr of s.projectiles.active) pr.active = false;
+    myHeli.pos.set(myHeli.pad.x, homeY + 30, myHeli.pad.z);
+    myHeli.lastWeaponFireTime = s.now - 10;
+    myHeli.lastDamageTime = s.now - 6; myHeli.speed = 30; myHeli.velAir.set(0, 0, 30);
+    const hpBeforeRepair = myHeli.hp;
+    for (let i = 0; i < 30 * 3; i++) { myHeli.speed = 30; s.update(1 / 30, null, true); }
+    out.cruiseSelfRepairGain = +(myHeli.hp - hpBeforeRepair).toFixed(1);
+    myHeli.smokeCooldown = 0; s.deployVehicleSmoke(myHeli, false);
+    out.flareCooldown = +myHeli.smokeCooldown.toFixed(1); out.flareDuration = +myHeli.flareTimer.toFixed(1);
+
+    window.__WZ.returnToMainMenu();
+    return out;
+  });
+  check('直升机起飞保护：基地空域内附近敌防空阵地有高炮视线也不开火、AI 步兵不锁定，开火暂歇后 3 秒恢复保护',
+    heliSurvival.home.placedAA && heliSurvival.home.hpAfter6s === heliSurvival.home.maxHp && !heliSurvival.home.aaTargetedPlayer &&
+    heliSurvival.home.botProtected && !heliSurvival.protectionAfterFire && heliSurvival.protectionRestoredAfterGrace,
+    JSON.stringify({ home: heliSurvival.home, afterFire: heliSurvival.protectionAfterFire, restored: heliSurvival.protectionRestoredAfterGrace }));
+  check('直升机脱离保护圈后：敌防空仍能正常开火毁伤（威慑保留）且触发预警、8 秒内不被瞬间融化，AI 伤害减免而玩家武器全额伤害',
+    heliSurvival.combatAA.pairFound && !heliSurvival.combatAA.homeProtected && heliSurvival.combatAA.sawThreatWarn &&
+    heliSurvival.combatAA.hpAfter8s < heliSurvival.combatAA.maxHp && heliSurvival.combatAA.alive &&
+    heliSurvival.playerFiredDmg === 100 && heliSurvival.aiDealtDmgToPlayerHeli < 60,
+    JSON.stringify({ combatAA: heliSurvival.combatAA, playerDmg: heliSurvival.playerFiredDmg, aiDmg: heliSurvival.aiDealtDmgToPlayerHeli }));
+  check('直升机脱离交火后飞行中可自修耐久，热诱弹冷却缩短至 9 秒且有效窗口不变',
+    heliSurvival.cruiseSelfRepairGain > 20 && heliSurvival.flareCooldown === 9 && heliSurvival.flareDuration > 4,
+    JSON.stringify({ cruiseRepair: heliSurvival.cruiseSelfRepairGain, flareCd: heliSurvival.flareCooldown, flareDur: heliSurvival.flareDuration }));
+
   console.log('\n── 5. 汇总控制台错误检查 ──');
   check('全流程页面 JS 运行时零异常 (pageerror = 0)', pageErrors.length === 0, pageErrors.slice(0, 5).join(' | '));
   check('全流程浏览器 console.error = 0', consoleErrors.length === 0, consoleErrors.slice(0, 5).join(' | '));

@@ -48,6 +48,9 @@ export class Vehicle {
   damageSmokeAcc = 0;
   lastDamageTime = -100; // game time when last hit, used for out-of-combat repair lockouts
   repairRate = 0; // current hull HP/s being restored (for HUD & diagnostics)
+  lastWeaponFireTime = -100; // game time of last offensive weapon shot (pauses home airspace protection)
+  aaThreatUntil = 0; // HUD warning window while an enemy AI AA gunner is tracking this aircraft
+  aaThreatDist = 0; // distance to the AA threat for HUD display
 
   driver: Soldier | null = null; // soldier sitting in driver seat (player or bot)
   playerControlled = false;
@@ -193,6 +196,9 @@ export class Vehicle {
     this.alive = true;
     this.lastDamageTime = -100;
     this.repairRate = 0;
+    this.lastWeaponFireTime = -100;
+    this.aaThreatUntil = 0;
+    this.aaThreatDist = 0;
     this.wreckTimer = 0;
     this.respawnTimer = 0;
     this.driver = null;

@@ -95,6 +95,10 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
 
   readonly AMMO_STATION_RADIUS = 4.5;
   readonly AMMO_STATION_COOLDOWN = 8;
+  /** Home helipad airspace radius (m) where AI air-defense, AI helis and bots hold fire so players can take off safely. */
+  readonly HELI_HOME_AIRSPACE_RADIUS = 135;
+  /** Seconds after firing a weapon before home airspace protection returns (prevents protected spawn-sniping). */
+  readonly HELI_HOME_FIRE_GRACE = 3;
   projectiles: ProjectileManager;
   targets: TargetManager | null = null;
   botBrain = new BotBrainSystem();
@@ -1202,6 +1206,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       if (veh.type === 'heli') {
         const fired = veh.consumePodOrMissile();
         if (fired !== 'hydra') return;
+        veh.lastWeaponFireTime = this.now;
         const muzzle = veh.getPodWorldPos(new THREE.Vector3(), true); // alternates L/R pods and advances parity
         const aimPoint = this.getVehicleCrosshairPoint(veh, 900);
         const speed = 190;
@@ -1270,6 +1275,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
 
     // Main cannon / autocannon / AA guns
     if (!veh.consumeMainShot()) return;
+    veh.lastWeaponFireTime = this.now;
     const twin = veh.type === 'aa' || veh.type === 'aa_gun';
     const muzzle = veh.getMuzzleWorldPos(new THREE.Vector3(), twin);
 
@@ -1476,7 +1482,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     if (veh.isAircraft) {
       // Helicopter IR flares + smoke screen: breaks SAM locks and blocks AI line of sight
       if (veh.smokeCooldown > 0) return;
-      veh.smokeCooldown = 13;
+      veh.smokeCooldown = 9; // 4.5s active window on a 9s cooldown keeps counterplay viable against staggered AA SAMs
       veh.flareTimer = 4.5;
       for (let i = 0; i < 6; i++) {
         const a = (i / 6) * Math.PI * 2;
@@ -1530,6 +1536,11 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     // cross-map melted in the first 10 seconds. Player-piloted helis and player-fired AA keep full lethality.
     if (veh.isAircraft && veh.driver && !veh.driver.isPlayer && (!attacker || !attacker.isPlayer)) {
       finalDmg *= 0.22;
+    }
+    // Player-piloted helicopter survivability vs AI crossfire: multiple AI AA guns + enemy AI helis can overlap,
+    // whereas a human pilot must react to warnings and position to shoot back. Player-fired AA keeps full damage.
+    if (veh.isAircraft && veh.driver?.isPlayer && veh.playerControlled && (!attacker || !attacker.isPlayer)) {
+      finalDmg *= 0.55;
     }
     veh.hp -= finalDmg;
 
@@ -2061,7 +2072,19 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     return true;
   }
 
+  /** True while an aircraft sits in its home helipad airspace (player-piloted aircraft must also not have fired for HELI_HOME_FIRE_GRACE seconds). */
+  isAircraftInHomeAirspace(veh: Vehicle): boolean {
+    if (!veh.isAircraft || !veh.alive) return false;
+    const dx = veh.pos.x - veh.pad.x, dz = veh.pos.z - veh.pad.z;
+    if (dx * dx + dz * dz >= this.HELI_HOME_AIRSPACE_RADIUS * this.HELI_HOME_AIRSPACE_RADIUS) return false;
+    // AI pilots naturally return-fire while climbing out; only apply the anti-spawn-camp fire grace to player aircraft
+    // so friendly AI helis don't drag cross-map AA flak splash onto the player's parked/departing helicopter.
+    if (veh.playerControlled) return this.now - veh.lastWeaponFireTime >= this.HELI_HOME_FIRE_GRACE;
+    return true;
+  }
+
   isBotVehicleTargetProtected(veh: Vehicle, _bot: Soldier, distToBot: number): boolean {
+    if (veh.isAircraft) return this.isAircraftInHomeAirspace(veh);
     // Anti-spawncamp shield for armor sitting near its own deployment pad/base:
     // AI can still fight vehicles that push out to the front, and can close-ambush (<46m) inside the pad area.
     const padDist = Math.hypot(veh.pos.x - veh.pad.x, veh.pos.z - veh.pad.z);
@@ -2126,7 +2149,8 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       if (v.driver) {
         const passiveDelay = engDriver ? 3.0 : 5.0;
         const passiveRate = engDriver ? 60 : v.maxHp * 0.04;
-        if (sinceHit >= passiveDelay && Math.abs(v.speed) < 6) {
+        // Aircraft restore hull integrity once clear of fire even at cruising speed (cannot hover-park mid-combat like a tank).
+        if (sinceHit >= passiveDelay && (v.isAircraft || Math.abs(v.speed) < 6)) {
           totalRate += passiveRate;
           if (v.driver.isPlayer) playerRate += passiveRate;
         }
@@ -3085,7 +3109,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
         if (col.hasLineOfSight(veh.pos.x, eyeY, veh.pos.z, tx, ty, tz) && !this.fx.isSmokeBlockingLOS(veh.pos.x, eyeY, veh.pos.z, tx, ty, tz)) {
           bestVehD = d; targetVeh = ev;
         }
-      } else if (ev.isAircraft && d < 195 && d < (targetAir ? Math.hypot(targetAir.pos.x - veh.pos.x, targetAir.pos.z - veh.pos.z) : Infinity)) {
+      } else if (ev.isAircraft && !this.isAircraftInHomeAirspace(ev) && d < (ev.playerControlled ? 165 : 195) && d < (targetAir ? Math.hypot(targetAir.pos.x - veh.pos.x, targetAir.pos.z - veh.pos.z) : Infinity)) {
         if (col.hasLineOfSight(veh.pos.x, eyeY, veh.pos.z, tx, ty, tz)) targetAir = ev;
       }
     }
@@ -3197,6 +3221,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
         if (veh.consumeMainShot()) {
           const attId = veh.driver?.id ?? -1, attName = veh.driver?.name ?? 'AI 飞行员';
           this.projectiles.spawn('heli30', muzzle.x, muzzle.y, muzzle.z, shootDir.x * spd, shootDir.y * spd, shootDir.z * spd, veh.team, attId, attName, 0.45);
+          veh.lastWeaponFireTime = this.now;
           audio.playGunshot('LMG', false, muzzle, false);
           this.fx.muzzleFlash(muzzle, shootDir, false);
           veh.flashMuzzle();
@@ -3220,6 +3245,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
           rd.z += (Math.random() - 0.5) * 0.03;
           rd.normalize();
           this.projectiles.spawn('hydra', podPos.x, podPos.y, podPos.z, rd.x * 185, rd.y * 185, rd.z * 185, veh.team, attId, attName, 0.32);
+          veh.lastWeaponFireTime = this.now;
           this.fx.muzzleFlash(podPos, rd, false);
         }
         audio.playRocketLaunch(veh.pos);
@@ -3239,9 +3265,11 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     const eyeX = turretOrigin.x, eyeZ = turretOrigin.z;
 
     let airTarget: Vehicle | null = null;
-    let airD = veh.type === 'aa_gun' ? 420 : 380;
+    // Effective AA envelope (300m fixed / 310m SPAA): prevents cross-map rear-base guns from shelling aircraft
+    // still departing their own helipad or fighting at the first frontline objectives.
+    let airD = veh.type === 'aa_gun' ? 300 : 310;
     for (const ev of this.vehicles) {
-      if (!ev.alive || !ev.isAircraft || ev.team === veh.team) continue;
+      if (!ev.alive || !ev.isAircraft || ev.team === veh.team || this.isAircraftInHomeAirspace(ev)) continue;
       const b = ev.getAABB();
       const ty = (b.cyMin + b.cyMax) * 0.5;
       const d3 = Math.hypot(b.cx - eyeX, ty - eyeY, b.cz - eyeZ);
@@ -3270,6 +3298,10 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     const grav = PROJECTILE_SPECS[kind].gravity;
 
     if (airTarget) {
+      if (airTarget.playerControlled) {
+        airTarget.aaThreatUntil = this.now + 0.4;
+        airTarget.aaThreatDist = airD;
+      }
       const b = airTarget.getAABB();
       const tx0 = b.cx, ty0 = (b.cyMin + b.cyMax) * 0.5, tz0 = b.cz;
       // Iterative intercept lead so shells meet a moving helicopter
@@ -3300,9 +3332,10 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
         if (col.hasLineOfSight(muzzle.x, muzzle.y, muzzle.z, tx, ty, tz) && veh.consumeMainShot()) {
           const attId = veh.driver?.id ?? -1, attName = veh.driver?.name ?? '防空炮手';
           const sdir = shootDir.clone();
-          sdir.x += (Math.random() - 0.5) * 0.016;
-          sdir.y += (Math.random() - 0.5) * 0.016;
-          sdir.z += (Math.random() - 0.5) * 0.016;
+          const spread = airTarget.playerControlled ? 0.024 : 0.016;
+          sdir.x += (Math.random() - 0.5) * spread;
+          sdir.y += (Math.random() - 0.5) * spread;
+          sdir.z += (Math.random() - 0.5) * spread;
           sdir.normalize();
           this.projectiles.spawn(kind, muzzle.x, muzzle.y, muzzle.z, sdir.x * spd, sdir.y * spd, sdir.z * spd, veh.team, attId, attName, 0.38);
           if (kind === 'flak') audio.playCannonFire(muzzle, false);
@@ -3311,13 +3344,16 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
           veh.flashMuzzle(true);
           this.fx.tracer(muzzle.x, muzzle.y, muzzle.z, muzzle.x + sdir.x * 360, muzzle.y + sdir.y * 360, muzzle.z + sdir.z * 360, spd);
           veh.aiBurstLeft--;
-          if (veh.aiBurstLeft <= 0) veh.aiBurstPause = veh.type === 'aa' ? 1.05 : 1.1;
+          if (veh.aiBurstLeft <= 0) veh.aiBurstPause = veh.type === 'aa'
+            ? (airTarget.playerControlled ? 1.3 : 1.05)
+            : (airTarget.playerControlled ? 1.55 : 1.1);
           this.botBrain.reportVehicleThreat(veh, this.now);
         }
       }
 
       // AI homing SAM launch with generous cooldown (counterable with C flares / cover)
-      if (veh.aiMissileCooldown <= 0 && airD < 310 && airTarget.flareTimer <= 0) {
+      const samRange = veh.type === 'aa_gun' ? 260 : 265;
+      if (veh.aiMissileCooldown <= 0 && airD < samRange && airTarget.flareTimer <= 0) {
         const tDir = new THREE.Vector3(tx - muzzle.x, ty - muzzle.y, tz - muzzle.z).normalize();
         if (barrelDir.angleTo(tDir) < 0.55 && col.hasLineOfSight(muzzle.x, muzzle.y, muzzle.z, tx, ty, tz)) {
           const pod = veh.getPodWorldPos(new THREE.Vector3(), true);
@@ -3326,7 +3362,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
           this.projectiles.spawn('sam', pod.x, pod.y, pod.z, iv.x, iv.y, iv.z, veh.team, attId, attName, 0.32, airTarget.id);
           audio.playRocketLaunch(pod);
           this.fx.muzzleFlash(pod, iv.clone().normalize(), false);
-          veh.aiMissileCooldown = 14 + (veh.id % 5);
+          veh.aiMissileCooldown = airTarget.playerControlled ? 20 + (veh.id % 5) : 14 + (veh.id % 5);
           if (airTarget.playerControlled || this.player.vehicle === airTarget) {
             this.onToast?.('警告：敌方高射阵地发射防空导弹！按 C 投放热诱弹规避！', 'warn');
           }
