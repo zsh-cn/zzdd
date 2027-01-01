@@ -5,6 +5,7 @@ import type { Soldier } from '../entities/soldier';
 import type { Vehicle } from '../vehicles/vehicle';
 import type { RaycastHit } from '../world/collision';
 import { DEG2RAD, clamp } from '../core/math';
+import { audio } from '../audio/audioEngine';
 
 export interface ShotGameContext {
   now: number;
@@ -22,6 +23,7 @@ export interface ShotGameContext {
   damageSoldier: (target: Soldier, dmg: number, attacker: Soldier | null, weaponName: string, isHeadshot: boolean, dist: number, part: 'head' | 'body' | 'limb') => void;
   damageVehicle: (veh: Vehicle, dmg: number, attacker: Soldier | null, weaponName: string, hitPos: THREE.Vector3, isExplosive: boolean) => void;
   onLocalPlayerShotResult?: (hitEnemy: boolean, headshot: boolean, killed: boolean, points: number) => void;
+  player?: Soldier; // local player reference for whiz-by audio (optional)
   rangeTargets?: any; // TargetManager when in gun range
   onRangeTargetHit?: (info: any, dmg: number, isHead: boolean, stats: ComputedStats) => void;
 }
@@ -175,10 +177,28 @@ export function fireHitscan(
         }
       }
 
+      // Supersonic bullet whiz-by audio when enemy shots pass near the player's head
+      if (!shooter.isPlayer && game.player && game.player.alive && p < 2) {
+        const pl = game.player as Soldier;
+        const hx = pl.pos.x - curOx, hz = pl.pos.z - curOz, hy = pl.pos.y + 1.4 - curOy;
+        const tClosest = hx * dx + hy * dy + hz * dz;
+        const distSqOrigin = hx * hx + hz * hz;
+        if (tClosest > 0.5 && tClosest < worldDist && distSqOrigin > 144) {
+          const cx = curOx + dx * tClosest - pl.pos.x, cy = curOy + dy * tClosest - (pl.pos.y + 1.4), cz = curOz + dz * tClosest - pl.pos.z;
+          if (cx * cx + cy * cy + cz * cz < 1.5 * 1.5) {
+            const side = (cx * right.x + cz * right.z) > 0 ? 0.65 : -0.65;
+            audio.playBulletWhiz(side);
+          }
+        }
+      }
+
       for (const v of game.vehicles) {
         if (!v.alive || v.team === shooter.team || v === shooter.vehicle) continue;
         const vb = v.getAABB();
-        const tVeh = rayBoxSimple(curOx, curOy, curOz, dx, dy, dz, vb.cx - vb.hx, vb.cyMin, vb.cz - vb.hz, vb.cx + vb.hx, vb.cyMax, vb.cz + vb.hz, bestT);
+        // Aircraft use a tighter core fuselage box for hitscan so ground-aimed stray bullets don't farm rotor-box corners.
+        const shrink = v.isAircraft ? 0.76 : 1;
+        const yPad = v.isAircraft ? (vb.cyMax - vb.cyMin) * 0.12 : 0;
+        const tVeh = rayBoxSimple(curOx, curOy, curOz, dx, dy, dz, vb.cx - vb.hx * shrink, vb.cyMin + yPad, vb.cz - vb.hz * shrink, vb.cx + vb.hx * shrink, vb.cyMax, vb.cz + vb.hz * shrink, bestT);
         if (tVeh !== null && tVeh < bestT) {
           bestT = tVeh;
           hitVehicle = v; hitSoldier = null; targetInfo = null;
@@ -239,11 +259,13 @@ export function fireHitscan(
         const isAT = stats.vehicleDamage >= 25;
         game.damageVehicle(hitVehicle, stats.vehicleDamage, shooter, weaponName, new THREE.Vector3(endX, endY, endZ), isAT);
         game.fx.impactSparks(endX, endY, endZ, dx * -1, 0.5, dz * -1, 'metal');
+        audio.playArmorHit(new THREE.Vector3(endX, endY, endZ));
         localBestResult.hit = true; // hitmarker for armor hits too
       } else if (worldHit) {
         hitSomething = true;
         const mat = worldHit.collider ? worldHit.collider.material : 'dirt';
         game.fx.impactSparks(worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, mat);
+        if (Math.random() < 0.14) audio.playRicochet(new THREE.Vector3(worldHit.x, worldHit.y, worldHit.z));
         if (game.fx.addBulletHole && (worldHit.dist < 90 || game.rangeTargets)) {
           game.fx.addBulletHole(worldHit.x, worldHit.y, worldHit.z, worldHit.nx, worldHit.ny, worldHit.nz, stats.def.category === 'SG' ? 1.5 : 1);
         }

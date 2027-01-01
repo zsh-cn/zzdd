@@ -1,10 +1,29 @@
 import * as THREE from 'three';
 import type { Vehicle } from '../vehicles/vehicle';
 import type { BattleSession, KillFeedEntry } from '../game';
-import { CLASSES, FACTIONS } from '../config/balance';
+import { CLASSES, teamUIColor } from '../config/balance';
 import type { WorldMapData } from '../world/maps';
-import { clamp, lerp, DEG2RAD, wrapAngle } from '../core/math';
+import { clamp, lerp, DEG2RAD } from '../core/math';
 import { icon } from './icons';
+
+const FRIENDLY = '#5bbcff';
+const ENEMY = '#ff704d';
+const WARN = '#f6bd4b';
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
+}
+
+function setHtml(el: HTMLElement, html: string): void {
+  if (el.dataset.lastHtml !== html) {
+    el.dataset.lastHtml = html;
+    el.innerHTML = html;
+  }
+}
+
+function setText(el: HTMLElement, text: string): void {
+  if (el.textContent !== text) el.textContent = text;
+}
 
 function vehicleSinceHit(s: BattleSession, v: Vehicle): number {
   return Math.max(0, s.now - v.lastDamageTime);
@@ -31,8 +50,9 @@ export class HUD {
   private damageArcTimer = 0;
   private bannerTimer = 0;
   private lastHudUpdate = 0;
-  private killsSinceStart = 0;
   private projVec = new THREE.Vector3();
+  private compassTop = 118;
+  private playerTeam: 0 | 1 = 0;
 
   // Cached DOM refs
   private el!: Record<string, HTMLElement>;
@@ -61,24 +81,21 @@ export class HUD {
       <div class="vignette-damage" id="hud-vig-dmg"></div>
       <div class="vignette-suppress" id="hud-vig-supp"></div>
 
-      <div class="minimap-panel" id="hud-minimap-box">
-        <canvas id="minimap-canvas" width="212" height="212"></canvas>
-        <div class="minimap-caption" id="minimap-cap">碎城防线</div>
-      </div>
-
-      <canvas id="compass-canvas" class="compass-bar" width="380" height="28"></canvas>
-
       <div class="hud-top-center" id="hud-top-box">
-        <div class="tickets-bar">
-          <div class="tk-num" id="tk-num-0" style="color:#38bdf8">800</div>
-          <div class="tk-bars">
-            <div class="tk-track"><div class="tk-fill" id="tk-bar-0" style="background:#38bdf8;width:50%"></div></div>
-            <div class="tk-track"><div class="tk-fill" id="tk-bar-1" style="background:#ff6b3d;width:50%"></div></div>
+        <div class="tickets-bar" id="tickets-bar">
+          <div class="tk-side friendly">
+            <span class="tk-role" id="tk-role-0">我方</span>
+            <span class="tk-num" id="tk-num-0">800</span>
+            <div class="tk-track"><div class="tk-fill" id="tk-bar-0" style="width:100%"></div></div>
           </div>
-          <div class="tk-num" id="tk-num-1" style="color:#ff6b3d">800</div>
-          <div class="timer-box"><div class="t" id="hud-timer">20:00</div><div class="lbl" id="hud-timer-lbl">剩余时间</div></div>
+          <div class="timer-box"><div class="t" id="hud-timer">20:00</div><div class="lbl" id="hud-timer-lbl">征服</div></div>
+          <div class="tk-side enemy">
+            <span class="tk-role" id="tk-role-1">敌方</span>
+            <span class="tk-num" id="tk-num-1">800</span>
+            <div class="tk-track"><div class="tk-fill" id="tk-bar-1" style="width:100%"></div></div>
+          </div>
         </div>
-        <div class="mode-goal-line" id="mode-goal">全面征服</div>
+        <div class="mode-goal-line"><span class="goal-pip"></span><span id="mode-goal">全面征服 · 控制多数据点</span><b id="mode-control" class="mode-control"></b></div>
         <div class="sector-strip hidden" id="sector-strip"></div>
         <div class="capture-status-strip hidden" id="capture-box">
           <div class="capture-squares" id="top-point-strip"></div>
@@ -87,6 +104,14 @@ export class HUD {
             <div class="ic-track"><i id="ic-fill" style="width:0%"></i></div>
           </div>
         </div>
+      </div>
+      <canvas id="compass-canvas" class="compass-bar" width="440" height="32"></canvas>
+      <div id="air-lock-box" class="air-lock-box hidden"></div>
+
+      <div class="minimap-panel" id="hud-minimap-box">
+        <div class="minimap-topline"><span>${icon('radar', 12)} 战术雷达</span><b>N</b></div>
+        <canvas id="minimap-canvas" width="224" height="224"></canvas>
+        <div class="minimap-caption"><span id="minimap-cap">碎城防线</span><span class="mm-range">140m</span></div>
       </div>
 
       <div class="killfeed" id="killfeed"></div>
@@ -97,62 +122,64 @@ export class HUD {
       </div>
 
       <div class="center-crosshair" id="crosshair">
-        <div class="ch-line" id="ch-t" style="width:2px;height:9px;left:-1px"></div>
-        <div class="ch-line" id="ch-b" style="width:2px;height:9px;left:-1px"></div>
-        <div class="ch-line" id="ch-l" style="width:9px;height:2px;top:-1px"></div>
-        <div class="ch-line" id="ch-r" style="width:9px;height:2px;top:-1px"></div>
-        <div id="ch-dot" style="position:absolute;width:3px;height:3px;background:#fff;left:-1.5px;top:-1.5px;border-radius:50%"></div>
+        <div class="ch-line" id="ch-t" style="width:2px;height:8px;left:-1px"></div>
+        <div class="ch-line" id="ch-b" style="width:2px;height:8px;left:-1px"></div>
+        <div class="ch-line" id="ch-l" style="width:8px;height:2px;top:-1px"></div>
+        <div class="ch-line" id="ch-r" style="width:8px;height:2px;top:-1px"></div>
+        <div id="ch-dot"></div>
       </div>
 
       <div class="hitmarker" id="hitmarker"><div></div><div></div><div></div><div></div></div>
 
       <svg id="damage-arc-svg" viewBox="0 0 340 340">
-        <path id="dmg-arc-path" d="M 170 42 A 128 128 0 0 1 170 42" fill="none" stroke="rgba(239,68,68,0.9)" stroke-width="12" stroke-linecap="round" opacity="0"/>
+        <path id="dmg-arc-path" d="M 170 42 A 128 128 0 0 1 170 42" fill="none" stroke="rgba(255,92,66,0.95)" stroke-width="10" stroke-linecap="butt" opacity="0"/>
       </svg>
 
       <div class="score-popup-wrap" id="score-wrap"></div>
       <div class="radio-log" id="radio-log"></div>
       <div class="prompt-bar" id="prompt-bar"></div>
       <div class="toast-stack" id="toast-stack"></div>
-      <div class="lock-hint hidden" id="lock-hint">点击画面锁定鼠标 ｜ ESC 暂停菜单 ｜ Tab 计分板</div>
+      <div class="lock-hint hidden" id="lock-hint">点击画面锁定鼠标 · <b>TAB</b> 计分板 · <b>ESC</b> 菜单</div>
 
       <div class="hud-bl" id="hud-bl">
         <div class="hp-row">
-          <span class="hp-num" id="hp-num">100</span>
-          <span class="stance-tag" id="stance-tag">立姿</span>
+          <div class="hp-value-wrap"><span class="hp-cross">${icon('medical', 16)}</span><span class="hp-num" id="hp-num">100</span></div>
+          <span class="stance-tag" id="stance-tag">站立</span>
         </div>
-        <div class="hp-track"><div class="hp-fill" id="hp-fill" style="width:100%"></div></div>
-        <div class="gadget-mini-row" style="font-size:11px;margin-top:3px">
-          <span id="medkit-label" style="color:#4ade80">[H] 急救包 ×2</span>
-          <span id="hp-regen-label" style="color:#86efac"></span>
+        <div class="hp-track"><div class="hp-fill" id="hp-fill" style="width:100%"></div><div class="hp-ticks"></div></div>
+        <div class="gadget-mini-row medkit-row">
+          <span id="medkit-label"><kbd>H</kbd> 急救包 ×2</span>
+          <span id="hp-regen-label"></span>
         </div>
-        <div class="gadget-mini-row"><span id="build-label">建造点 [B]</span><span id="build-val">100</span></div>
-        <div class="build-bar-track"><div id="build-fill" style="height:100%;background:#38bdf8;width:100%"></div></div>
-        <div class="gadget-mini-row" style="margin-top:6px;color:#fbbf24"><span id="cls-spec-label">兵种专属</span></div>
+        <div class="build-row">
+          <span id="build-label"><kbd>B</kbd> 工事</span>
+          <div class="build-bar-track"><div id="build-fill"></div></div>
+          <span id="build-val">100</span>
+        </div>
+        <div class="rank-line" id="cls-spec-label">列兵 · 0</div>
       </div>
 
       <div class="hud-br" id="hud-br">
         <div class="wep-name-line"><span id="wep-name">M4A1</span><span class="firemode-tag" id="wep-mode">全自动</span></div>
-        <div class="ammo-big" id="ammo-big">30 <span>/ 180</span></div>
+        <div class="ammo-row"><div class="ammo-big" id="ammo-big"></div><span class="ammo-status" id="ammo-status"></span></div>
+        <div class="ammo-progress hidden" id="ammo-progress"><i id="ammo-progress-fill"></i></div>
         <div class="equip-row">
-          <span class="equip-chip" id="eq-frag">G 手雷 ×3</span>
-          <span class="equip-chip" id="eq-tac">4 烟雾 ×2</span>
-          <span class="equip-chip ready" id="eq-spec">[X] 专属装备</span>
+          <span class="equip-chip" id="eq-frag"><kbd>G</kbd><span>手雷</span><b>3</b></span>
+          <span class="equip-chip" id="eq-tac"><kbd>4</kbd><span>烟雾</span><b>2</b></span>
+        </div>
+        <div class="weapon-slots" id="weapon-slots">
+          <div class="wslot" id="ws-primary"></div>
+          <div class="wslot" id="ws-secondary"></div>
+          <div class="wslot wslot-special ready" id="eq-spec"></div>
         </div>
       </div>
 
-      <div id="air-lock-box" class="hidden" style="position:absolute;top:35%;left:50%;transform:translate(-50%,-50%);font-size:12px;font-weight:700;letter-spacing:0.5px;color:#fbbf24;text-shadow:0 0 4px #000,0 0 8px #000;padding:3px 10px;border-radius:4px;background:rgba(8,13,20,0.45);pointer-events:none;white-space:nowrap"></div>
-      <div class="capture-bar-box hidden" id="veh-panel" style="bottom:108px;width:360px">
-        <div style="display:flex;justify-content:space-between;font-size:12px">
-          <b id="veh-name">主战坦克 MBT</b>
-          <span id="veh-speed">0 km/h</span>
-        </div>
-        <div class="tk-track" style="height:6px;margin:5px 0"><div class="tk-fill" id="veh-hp-bar" style="background:#4ade80;width:100%"></div></div>
-        <div id="veh-repair-info" style="font-size:11px;min-height:14px;margin:2px 0;color:#86efac"></div>
-        <div class="tk-track" style="height:4px"><div class="tk-fill" id="veh-reload-bar" style="background:#fbbf24;width:100%"></div></div>
-        <div style="display:flex;justify-content:space-between;font-size:11px;margin-top:6px;color:#cbd5e1">
-          <span id="veh-wep1">[1] 主炮 HE</span><span id="veh-wep2">[2] 机枪 150</span><span id="veh-smoke">[C] 烟幕×2</span>
-        </div>
+      <div class="vehicle-panel hidden" id="veh-panel">
+        <div class="veh-head"><span class="veh-title">${icon('armor', 15)}<b id="veh-name">主战坦克 MBT</b></span><span id="veh-speed">0 km/h</span></div>
+        <div class="veh-hp-line"><span>装甲</span><div class="veh-hp-track"><div id="veh-hp-bar" style="width:100%"></div></div></div>
+        <div class="veh-reload-line"><span>装填</span><div class="veh-reload-track"><i id="veh-reload-bar"></i></div></div>
+        <div class="veh-repair-info" id="veh-repair-info">装甲完好</div>
+        <div class="veh-weapons"><span id="veh-wep1">[1] 主炮 HE</span><span id="veh-wep2">[2] 机枪 150</span><span id="veh-smoke">[C] 烟幕×2</span></div>
       </div>
 
       <div class="scope-overlay hidden" id="scope-overlay">
@@ -209,12 +236,13 @@ export class HUD {
     `;
 
     const ids = [
-      'hud-vig-dmg', 'hud-vig-supp', 'minimap-canvas', 'minimap-cap', 'compass-canvas', 'tk-num-0', 'tk-num-1',
-      'tk-bar-0', 'tk-bar-1', 'hud-timer', 'hud-timer-lbl', 'mode-goal', 'sector-strip', 'killfeed', 'hud-banner',
+      'hud-vig-dmg', 'hud-vig-supp', 'minimap-canvas', 'minimap-cap', 'compass-canvas', 'tickets-bar', 'tk-role-0', 'tk-role-1', 'tk-num-0', 'tk-num-1',
+      'tk-bar-0', 'tk-bar-1', 'hud-timer', 'hud-timer-lbl', 'mode-goal', 'mode-control', 'sector-strip', 'killfeed', 'hud-banner',
       'banner-title', 'banner-sub', 'crosshair', 'ch-t', 'ch-b', 'ch-l', 'ch-r', 'ch-dot', 'hitmarker', 'dmg-arc-path',
       'capture-box', 'top-point-strip', 'infantry-cap-bar', 'ic-label', 'ic-pct', 'ic-fill', 'score-wrap', 'radio-log', 'prompt-bar', 'toast-stack',
       'lock-hint', 'hp-num', 'stance-tag', 'hp-fill', 'medkit-label', 'hp-regen-label', 'build-label', 'build-val', 'build-fill', 'cls-spec-label',
-      'wep-name', 'wep-mode', 'ammo-big', 'eq-frag', 'eq-tac', 'eq-spec', 'veh-panel', 'veh-name', 'veh-speed',
+      'wep-name', 'wep-mode', 'ammo-big', 'ammo-status', 'ammo-progress', 'ammo-progress-fill', 'ws-primary', 'ws-secondary',
+      'eq-frag', 'eq-tac', 'eq-spec', 'veh-panel', 'veh-name', 'veh-speed',
       'veh-hp-bar', 'veh-repair-info', 'veh-reload-bar', 'veh-wep1', 'veh-wep2', 'veh-smoke', 'scope-overlay', 'scope-info', 'air-lock-box',
       'death-overlay', 'death-killer', 'death-weapon', 'death-timer-text', 'range-panel', 'range-tips',
       'rs-shots', 'rs-acc', 'rs-hs', 'rs-dps', 'rs-peak', 'rs-avg', 'rs-dist', 'rs-ttk', 'rs-killinfo',
@@ -245,6 +273,7 @@ export class HUD {
     this.el.hitmarker.style.opacity = '0';
     (this.el['dmg-arc-path'] as unknown as SVGPathElement).setAttribute('opacity', '0');
     this.hideDeathOverlay();
+    this.root.classList.remove('low-hp', 'in-vehicle');
     for (const f of this.floats) { f.active = false; f.el.style.display = 'none'; }
   }
 
@@ -276,60 +305,57 @@ export class HUD {
     const wrap = this.el.killfeed;
     const item = document.createElement('div');
     item.className = 'kf-item';
-    const kCol = e.killerTeam === 0 ? '#7dd3fc' : '#fdba74';
-    const vCol = e.victimTeam === 0 ? '#7dd3fc' : '#fdba74';
-    item.innerHTML = `<span class="kf-name" style="color:${kCol}">${e.killerName}</span><span class="kf-weapon">${icon(e.isVehicleDestroy ? 'blast' : 'skull', 13)}<span>[${e.weapon}${e.headshot ? ' · 爆头' : ''}]</span></span><span class="kf-name" style="color:${vCol}">${e.victimName}</span>`;
+    const kCol = teamUIColor(e.killerTeam as 0 | 1, this.playerTeam);
+    const vCol = teamUIColor(e.victimTeam as 0 | 1, this.playerTeam);
+    item.innerHTML = `<span class="kf-name" style="color:${kCol}">${escapeHtml(e.killerName)}</span><span class="kf-weapon">${icon(e.isVehicleDestroy ? 'blast' : 'skull', 12)}<span>${escapeHtml(e.weapon)}</span>${e.headshot ? '<em>爆头</em>' : ''}</span><span class="kf-name" style="color:${vCol}">${escapeHtml(e.victimName)}</span>`;
     wrap.appendChild(item);
-    while (wrap.children.length > 6) wrap.removeChild(wrap.firstChild!);
-    window.setTimeout(() => { item.style.opacity = '0'; item.style.transition = 'opacity 0.4s'; window.setTimeout(() => item.remove(), 420); }, 6500);
+    while (wrap.children.length > 4) wrap.removeChild(wrap.firstChild!);
+    window.setTimeout(() => { item.classList.add('fade-out'); window.setTimeout(() => item.remove(), 360); }, 5600);
   }
 
   pushRadio(text: string, friendly: boolean): void {
     const wrap = this.el['radio-log'];
     const item = document.createElement('div');
-    item.className = 'radio-item';
-    item.style.borderLeftColor = friendly ? '#38bdf8' : '#f59e0b';
-    item.innerHTML = `<span class="radio-tag" style="color:${friendly ? '#7dd3fc' : '#fbbf24'}">${icon('radio', 13)}无线电</span><span class="radio-text">${text}</span>`;
+    item.className = `radio-item ${friendly ? 'friendly' : 'warn'}`;
+    item.innerHTML = `<span class="radio-tag">${icon('radio', 12)}${friendly ? '友军' : '战情'}</span><span class="radio-text">${escapeHtml(text)}</span>`;
     wrap.appendChild(item);
-    while (wrap.children.length > 3) wrap.removeChild(wrap.firstChild!);
-    window.setTimeout(() => { item.remove(); }, 6500);
+    while (wrap.children.length > 2) wrap.removeChild(wrap.firstChild!);
+    window.setTimeout(() => item.remove(), 5800);
   }
 
   pushScorePopup(points: number, label: string): void {
     const wrap = this.el['score-wrap'];
     const d = document.createElement('div');
     d.className = 'score-pop';
-    d.textContent = `+${points}  ${label}`;
+    d.innerHTML = `<b>+${points}</b><span>${escapeHtml(label)}</span>`;
     wrap.appendChild(d);
-    while (wrap.children.length > 4) wrap.removeChild(wrap.firstChild!);
-    window.setTimeout(() => d.remove(), 1550);
+    while (wrap.children.length > 3) wrap.removeChild(wrap.firstChild!);
+    window.setTimeout(() => d.remove(), 1450);
   }
 
   pushToast(text: string, kind: 'info' | 'warn' | 'good' = 'info'): void {
     const wrap = this.el['toast-stack'];
     const d = document.createElement('div');
-    d.className = 'toast-msg';
-    d.style.borderLeftColor = kind === 'good' ? '#4ade80' : kind === 'warn' ? '#f87171' : '#38bdf8';
+    d.className = `toast-msg ${kind}`;
     d.textContent = text;
     wrap.appendChild(d);
-    while (wrap.children.length > 4) wrap.removeChild(wrap.firstChild!);
-    window.setTimeout(() => d.remove(), 3200);
+    while (wrap.children.length > 3) wrap.removeChild(wrap.firstChild!);
+    window.setTimeout(() => d.remove(), 3000);
   }
 
   showBanner(title: string, sub: string, duration = 3.2): void {
-    (this.el['banner-title'] as HTMLElement).textContent = title;
-    (this.el['banner-sub'] as HTMLElement).textContent = sub;
+    setText(this.el['banner-title'], title);
+    setText(this.el['banner-sub'], sub);
     this.el['hud-banner'].style.opacity = '1';
     this.bannerTimer = duration;
   }
 
   showHitmarker(headshot: boolean, killed: boolean): void {
-    this.hitTimer = 0.18;
+    this.hitTimer = killed ? 0.28 : 0.16;
     const hm = this.el.hitmarker;
+    hm.classList.toggle('kill', killed);
+    hm.classList.toggle('headshot', headshot);
     hm.style.opacity = '1';
-    hm.querySelectorAll('div').forEach((d) => {
-      (d as HTMLElement).style.background = killed ? (headshot ? '#fbbf24' : '#ff4444') : headshot ? '#fbbf24' : '#ffffff';
-    });
   }
 
   showDamageFlash(dmg: number): void {
@@ -341,7 +367,7 @@ export class HUD {
     // angleRad = 0 ahead, positive right? From game: worldAngle - playerHeading where north = 0, east(+X) = +pi/2 -> positive angle means attacker is to the right!
     const deg = angleRad / DEG2RAD;
     const r = 128, cx = 170, cy = 170;
-    const halfSpan = 24;
+    const halfSpan = 20;
     const a0 = (deg - halfSpan - 90) * DEG2RAD; // SVG arc angles: 0 deg = +X; angle 0 (ahead) = top (-90 deg)
     const a1 = (deg + halfSpan - 90) * DEG2RAD;
     const x0 = cx + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r;
@@ -365,23 +391,27 @@ export class HUD {
   update(dt: number, session: BattleSession, pointerLocked: boolean, scoreboardOpen: boolean): void {
     if (!this.visible) return;
     const p = session.player;
+    this.playerTeam = session.playerTeam;
+    this.root.style.setProperty('--hud-scale', `${session.settings.hudScale ?? 1}`);
+    this.root.classList.toggle('low-hp', p.alive && !p.vehicle && !session.rangeMode && p.hp < 35);
+    this.root.classList.toggle('in-vehicle', Boolean(p.vehicle) && !session.rangeMode);
 
-    // High-frequency visual elements (crosshair / hitmarkers / floating numbers)
+    // High-frequency visual elements: immediate feedback is never throttled.
     if (this.hitTimer > 0) {
       this.hitTimer -= dt;
       if (this.hitTimer <= 0) this.el.hitmarker.style.opacity = '0';
     }
     if (this.damageVigTimer > 0) {
       this.damageVigTimer -= dt;
-      this.el['hud-vig-dmg'].style.opacity = `${clamp(this.damageVigTimer * 3, 0, 0.95)}`;
+      this.el['hud-vig-dmg'].style.opacity = `${clamp(this.damageVigTimer * 1.7, 0, 0.62)}`;
     } else {
       this.el['hud-vig-dmg'].style.opacity = '0';
     }
-    this.el['hud-vig-supp'].style.opacity = `${clamp(p.suppression * 0.85, 0, 0.85)}`;
+    this.el['hud-vig-supp'].style.opacity = `${clamp(p.suppression * 0.65, 0, 0.62)}`;
 
     if (this.damageArcTimer > 0) {
-      this.damageArcTimer -= dt;
-      if (this.damageArcTimer <= 0) (this.el['dmg-arc-path'] as unknown as SVGPathElement).setAttribute('opacity', '0');
+      this.damageArcTimer = Math.max(0, this.damageArcTimer - dt);
+      (this.el['dmg-arc-path'] as unknown as SVGPathElement).setAttribute('opacity', `${clamp(this.damageArcTimer / 1.2, 0, 1) * 0.95}`);
     }
 
     if (this.bannerTimer > 0) {
@@ -389,7 +419,6 @@ export class HUD {
       if (this.bannerTimer <= 0) this.el['hud-banner'].style.opacity = '0';
     }
 
-    // Floating damage numbers projection
     for (const f of this.floats) {
       if (!f.active) continue;
       f.age += dt;
@@ -404,7 +433,7 @@ export class HUD {
       f.el.style.opacity = `${1 - (f.age / f.life) * (f.age / f.life)}`;
     }
 
-    // Dynamic crosshair: suppressed when aiming through a non-iron primary optic so the optic's own clean reticle shows.
+    // Dynamic crosshair: suppressed when the weapon's own optic reticle is clear.
     const stats = p.currentStats();
     const opticOwnReticle = p.slotIndex === 0 && stats.opticStyle !== 'iron' && p.adsAmount > 0.72;
     const showCH = !session.scopeOverlayActive && !opticOwnReticle && (session.state === 'playing' || session.state === 'range' || session.state === 'deploying') && p.alive && !scoreboardOpen;
@@ -414,14 +443,10 @@ export class HUD {
       const fov = session.camera.fov;
       const pxPerRad = (window.innerHeight * 0.5) / Math.tan((fov * 0.5) * DEG2RAD);
       const gap = p.vehicle ? 12 : clamp(Math.tan(baseSpread * DEG2RAD) * pxPerRad, 3, 75);
-      this.el['ch-t'].style.top = `${-gap - 9}px`;
+      this.el['ch-t'].style.top = `${-gap - 8}px`;
       this.el['ch-b'].style.top = `${gap}px`;
-      this.el['ch-l'].style.left = `${-gap - 9}px`;
+      this.el['ch-l'].style.left = `${-gap - 8}px`;
       this.el['ch-r'].style.left = `${gap}px`;
-      (this.el['ch-t'] as HTMLElement).style.opacity = '0.92';
-      (this.el['ch-b'] as HTMLElement).style.opacity = '0.92';
-      (this.el['ch-l'] as HTMLElement).style.opacity = '0.92';
-      (this.el['ch-r'] as HTMLElement).style.opacity = '0.92';
     }
 
     // Scope overlay
@@ -433,46 +458,42 @@ export class HUD {
       (this.el['scope-info'] as HTMLElement).style.bottom = session.player.vehicle ? '30%' : '22%';
     }
 
-    // Air defense SAM lock / incoming missile warning indicator
+    // Threat warnings stay high-contrast and above the central aiming cone.
     const alb = this.el['air-lock-box'];
-    let albText = '', albColor = '#fbbf24';
-    if (session.state === 'playing' && p.alive && p.vehicle) {
+    let albText = '', albTone = 'info', albIcon = 'shield';
+    if (session.state === 'playing' && p.alive && p.vehicle && !scoreboardOpen) {
       const v = p.vehicle;
       if (v.isAircraft) {
         const incoming = session.projectiles.active.some((pr) => pr.kind === 'sam' && pr.homingTargetId === v.id);
         const dxPad = v.pos.x - v.pad.x, dzPad = v.pos.z - v.pad.z;
-        const rHome = session.HELI_HOME_AIRSPACE_RADIUS;
-        const inHomeZone = dxPad * dxPad + dzPad * dzPad < rHome * rHome;
+        const inHomeZone = dxPad * dxPad + dzPad * dzPad < session.HELI_HOME_AIRSPACE_RADIUS ** 2;
         if (incoming) {
-          albText = `⚠ 防空导弹来袭！按 [C] 投放热诱弹 ${v.smokeCooldown > 0 ? `(${v.smokeCooldown.toFixed(0)}s冷却)` : ''} ⚠`;
-          albColor = Math.floor(performance.now() / 200) % 2 === 0 ? '#ff4d2e' : '#fca5a5';
+          albText = `防空导弹来袭 · 按 C 投放热诱弹${v.smokeCooldown > 0 ? `（冷却 ${v.smokeCooldown.toFixed(0)}s）` : ''}`;
+          albTone = 'critical'; albIcon = 'alert';
         } else if (session.isAircraftInHomeAirspace(v)) {
-          albText = '◆ 己方基地空域保护中（开火或飞出保护圈后解除）';
-          albColor = '#38bdf8';
+          albText = '己方基地空域保护中';
+          albTone = 'info'; albIcon = 'shield';
         } else if (inHomeZone) {
-          albText = `◇ 基地空域保护暂歇 · 停火 ${session.HELI_HOME_FIRE_GRACE} 秒后恢复`;
-          albColor = '#fde68a';
+          albText = `空域保护暂歇 · 停火 ${session.HELI_HOME_FIRE_GRACE} 秒恢复`;
+          albTone = 'muted'; albIcon = 'shield';
         } else if (v.aaThreatUntil > session.now) {
-          albText = `⚠ 被敌方防空阵地瞄准（约 ${Math.round(v.aaThreatDist)}m）— 机动规避 / 按 [C] 热诱弹`;
-          albColor = Math.floor(performance.now() / 400) % 2 === 0 ? '#fbbf24' : '#fde68a';
+          albText = `遭防空阵地瞄准（约 ${Math.round(v.aaThreatDist)}m）· 规避 / C 热诱弹`;
+          albTone = 'warn'; albIcon = 'alert';
         }
       } else if ((v.type === 'aa' || v.type === 'aa_gun') && v.weaponMode === 1) {
         if (v.lockedTargetId !== null) {
-          albText = '◆ 已锁定敌方直升机 — 左键发射防空导弹 ◆';
-          albColor = '#4ade80';
+          albText = '已锁定敌方直升机 · 左键发射导弹';
+          albTone = 'good'; albIcon = 'target';
         } else if (v.mainReload > 0 && v.reloadWeaponMode === 1) {
           albText = `防空导弹装填中 ${v.mainReload.toFixed(1)}s`;
-          albColor = '#94a3b8';
-        } else {
-          albText = '◇ 防空导弹：准星对准直升机附近自动锁定（点击发射）';
-          albColor = '#fde68a';
+          albTone = 'muted'; albIcon = 'lock';
         }
       }
     }
     if (albText) {
       alb.classList.remove('hidden');
-      if (alb.textContent !== albText) alb.textContent = albText;
-      alb.style.color = albColor;
+      alb.className = `air-lock-box tone-${albTone}`;
+      setHtml(alb, `<span class="air-lock-icon">${icon(albIcon as any, 14)}</span><span>${escapeHtml(albText)}</span>`);
     } else {
       alb.classList.add('hidden');
     }
@@ -500,213 +521,263 @@ export class HUD {
     this.el['hud-top-box'].style.display = isRange ? 'none' : 'flex';
     this.el['hud-minimap-box'].style.display = isRange ? 'none' : 'block';
     (this.el['compass-canvas'] as HTMLElement).style.display = isRange ? 'none' : 'block';
-    this.el['hud-bl'].style.display = isRange ? 'none' : 'block';
+    this.el['hud-bl'].style.display = isRange || p.vehicle ? 'none' : 'block';
     if (isRange) this.el['capture-box'].classList.add('hidden');
 
     if (isRange) {
       const rs = session.getRangeStats();
-      (this.el['rs-shots'] as HTMLElement).textContent = `${rs.shotsFired}`;
-      (this.el['rs-acc'] as HTMLElement).textContent = `${rs.accuracy.toFixed(1)}%`;
-      (this.el['rs-hs'] as HTMLElement).textContent = `${rs.headshotRate.toFixed(1)}%`;
-      (this.el['rs-dps'] as HTMLElement).textContent = `${Math.round(rs.dpsNow)}`;
-      (this.el['rs-peak'] as HTMLElement).textContent = `${Math.round(rs.peakDps)}`;
-      (this.el['rs-avg'] as HTMLElement).textContent = `${rs.avgDamagePerHit.toFixed(1)}`;
-      (this.el['rs-dist'] as HTMLElement).textContent = rs.lastHitDist > 0 ? `${rs.lastHitDist.toFixed(1)} m` : '—';
-      (this.el['rs-ttk'] as HTMLElement).textContent = rs.lastTTKMs > 0 ? `${rs.lastTTKMs} ms` : '—';
-      (this.el['rs-killinfo'] as HTMLElement).textContent = rs.lastKillInfo || '瞄准靶纸/假人开火测试散布与伤害';
+      setText(this.el['rs-shots'], `${rs.shotsFired}`);
+      setText(this.el['rs-acc'], `${rs.accuracy.toFixed(1)}%`);
+      setText(this.el['rs-hs'], `${rs.headshotRate.toFixed(1)}%`);
+      setText(this.el['rs-dps'], `${Math.round(rs.dpsNow)}`);
+      setText(this.el['rs-peak'], `${Math.round(rs.peakDps)}`);
+      setText(this.el['rs-avg'], `${rs.avgDamagePerHit.toFixed(1)}`);
+      setText(this.el['rs-dist'], rs.lastHitDist > 0 ? `${rs.lastHitDist.toFixed(1)} m` : '—');
+      setText(this.el['rs-ttk'], rs.lastTTKMs > 0 ? `${rs.lastTTKMs} ms` : '—');
+      setText(this.el['rs-killinfo'], rs.lastKillInfo || '瞄准靶纸/假人开火测试散布与伤害');
     } else {
       this.updateBattleWidgets(session);
     }
 
-    // Common weapon & ammo widget
+    this.updateWeaponWidget(session);
+    this.updatePrompts(session);
+  }
+
+  private updateWeaponWidget(session: BattleSession): void {
+    const p = session.player;
+    const hudBr = this.el['hud-br'];
+    const ammoBig = this.el['ammo-big'];
+    const ammoStatus = this.el['ammo-status'];
+    const progressWrap = this.el['ammo-progress'];
+    const progressFill = this.el['ammo-progress-fill'];
+    const fmLabels: Record<string, string> = { auto: '全自动', semi: '半自动', bolt: '栓动', pump: '泵动' };
+    let mag = 0, magSize = 1, reloading = false, reloadLeft = 0, reloadDur = 1;
+
     if (p.vehicle) {
       const v = p.vehicle;
-      (this.el['wep-name'] as HTMLElement).textContent = v.armorName;
-      const modeLabel = v.type === 'mbt' ? '120mm 滑膛炮' : v.type === 'ifv' ? '30mm 机炮'
-        : v.type === 'heli' ? (v.weaponMode === 0 ? '30mm 航空机炮' : '70mm 火箭巢')
-        : v.type === 'aa' ? (v.weaponMode === 0 ? '双联25mm高射炮' : '近程防空导弹')
-        : (v.weaponMode === 0 ? '双联57mm近炸高炮' : '近程防空导弹');
-      (this.el['wep-mode'] as HTMLElement).textContent = modeLabel;
-      let ammoText: string;
+      const primaryShort = v.type === 'mbt' ? '主炮' : v.type === 'ifv' ? '机炮' : '高炮';
+      const secondaryShort = v.type === 'mbt' || v.type === 'ifv' ? '机枪' : v.type === 'heli' ? '火箭' : '导弹';
+      const activeName = v.weaponMode === 0
+        ? (v.type === 'mbt' ? '120mm 主炮' : v.type === 'ifv' ? '30mm 机炮' : v.type === 'heli' ? '30mm 航空机炮' : v.type === 'aa' ? '双联25mm 高射炮' : '双联57mm 高射炮')
+        : (v.type === 'mbt' || v.type === 'ifv' ? '同轴机枪' : v.type === 'heli' ? '70mm 火箭巢' : '近程防空导弹');
+      setText(this.el['wep-name'], activeName);
+      setText(this.el['wep-mode'], v.weaponMode === 0 && v.type === 'mbt' ? (v.heMode ? 'HE 高爆' : 'AP 穿甲') : v.weaponMode === 1 && (v.type === 'aa' || v.type === 'aa_gun') ? '自动寻的' : '车载');
+      reloading = v.mainReload > 0 && (v.weaponMode === 0 ? v.reloadWeaponMode === 0 : v.reloadWeaponMode === 1 || v.type === 'mbt');
+      reloadLeft = v.mainReload;
+      reloadDur = Math.max(0.1, v.mainReloadDuration);
       if (v.weaponMode === 0) {
-        ammoText = v.type === 'mbt'
-          ? (v.mainReload > 0 ? `装填 ${v.mainReload.toFixed(1)}s` : '主炮就绪')
-          : (v.mainReload > 0 && v.reloadWeaponMode === 0 ? `装填 ${v.mainReload.toFixed(1)}s` : `${v.beltAmmo} <span>发</span>`);
+        mag = v.type === 'mbt' ? (reloading ? 0 : 1) : v.beltAmmo;
+        magSize = v.type === 'mbt' ? 1 : Math.max(80, v.beltAmmo);
+        setHtml(ammoBig, v.type === 'mbt'
+          ? `<span class="ammo-mag vehicle-ready">${reloading ? '——' : '就绪'}</span>`
+          : `<span class="ammo-mag">${mag}</span><span class="ammo-sep">/</span><span class="ammo-res">弹链</span>`);
+      } else if (v.type === 'heli' || v.type === 'aa' || v.type === 'aa_gun') {
+        mag = v.coaxMag; magSize = Math.max(16, v.coaxMag);
+        setHtml(ammoBig, `<span class="ammo-mag">${mag}</span><span class="ammo-sep">×</span><span class="ammo-res">${v.type === 'heli' ? '火箭' : '导弹'}</span>`);
       } else {
-        if (v.type === 'heli' || v.type === 'aa' || v.type === 'aa_gun') {
-          const unit = v.type === 'heli' ? '火箭' : '导弹';
-          ammoText = v.mainReload > 0 && v.reloadWeaponMode === 1
-            ? `<span style="font-size:24px;color:#fbbf24">装填 ${v.mainReload.toFixed(1)}s</span>`
-            : `${v.coaxMag} <span>${unit}</span>`;
-        } else {
-          ammoText = `${v.coaxMag} <span>机枪</span>`;
-        }
+        mag = v.coaxMag; magSize = Math.max(100, v.coaxMag);
+        setHtml(ammoBig, `<span class="ammo-mag">${mag}</span><span class="ammo-res">机枪</span>`);
       }
-      (this.el['ammo-big'] as HTMLElement).innerHTML = ammoText;
-    } else if (p.slotIndex === 2) {
-      (this.el['wep-name'] as HTMLElement).textContent = p.classId === 'engineer' ? 'PF-98 反坦克火箭筒' : '榴弹发射器 (40mm)';
-      (this.el['wep-mode'] as HTMLElement).textContent = p.reloading ? '装填中' : '爆炸溅射';
-      (this.el['ammo-big'] as HTMLElement).innerHTML = `${p.specialLoaded} <span>/ ${p.specialAmmoPool}</span>`;
+      setText(ammoStatus, reloading ? `装填 ${reloadLeft.toFixed(1)}s` : v.weaponMode === 1 && (v.type === 'aa' || v.type === 'aa_gun') ? '导弹模式' : '');
+      setHtml(this.el['ws-primary'], `<kbd>1</kbd><span>${primaryShort}</span>`);
+      setHtml(this.el['ws-secondary'], `<kbd>2</kbd><span>${secondaryShort}</span>`);
+      this.el['ws-primary'].classList.toggle('active', v.weaponMode === 0);
+      this.el['ws-secondary'].classList.toggle('active', v.weaponMode === 1);
+      setHtml(this.el['eq-spec'], `<kbd>C</kbd><span>${v.isAircraft ? '热诱' : '烟幕'}</span><b>${v.smokeCooldown > 0 ? `${Math.ceil(v.smokeCooldown)}s` : v.isAircraft ? '就绪' : `×${v.smokeCharges}`}</b>`);
+      this.el['eq-spec'].classList.toggle('active', false);
+      this.el['eq-spec'].classList.toggle('ready', v.smokeCooldown <= 0);
+      hudBr.classList.add('vehicle-weapon');
     } else {
-      (this.el['wep-name'] as HTMLElement).textContent = p.currentStats().def.name;
-      const fmLabels: Record<string, string> = { auto: '全自动', semi: '半自动', bolt: '栓动', pump: '泵动' };
-      (this.el['wep-mode'] as HTMLElement).textContent = p.reloading ? '换弹中...' : fmLabels[p.currentStats().fireMode] ?? '';
-      (this.el['ammo-big'] as HTMLElement).innerHTML = p.reloading
-        ? `<span style="font-size:26px;color:#fbbf24">装填 ${(p.reloadTimer).toFixed(1)}s</span>`
-        : `${p.currentMag()} <span>/ ${p.currentReserve()}</span>`;
+      hudBr.classList.remove('vehicle-weapon');
+      reloading = p.reloading;
+      reloadLeft = p.reloadTimer; reloadDur = Math.max(0.1, p.reloadDuration);
+      const isLauncher = p.slotIndex === 2;
+      if (isLauncher) {
+        setText(this.el['wep-name'], p.classId === 'engineer' ? 'PF-98 反坦克火箭筒' : '40mm 榴弹发射器');
+        setText(this.el['wep-mode'], p.reloading ? '装填中' : '爆炸溅射');
+        mag = p.specialLoaded; magSize = Math.max(1, p.specialLoaded || 1);
+        setHtml(ammoBig, `<span class="ammo-mag">${mag}</span><span class="ammo-sep">/</span><span class="ammo-res">${p.specialAmmoPool}</span>`);
+      } else {
+        const st = p.currentStats();
+        setText(this.el['wep-name'], st.def.name);
+        setText(this.el['wep-mode'], p.reloading ? '装填中' : (fmLabels[st.fireMode] ?? ''));
+        mag = p.currentMag(); magSize = st.magSize;
+        setHtml(ammoBig, `<span class="ammo-mag">${mag}</span><span class="ammo-sep">/</span><span class="ammo-res">${p.currentReserve()}</span>`);
+      }
+      setText(ammoStatus, reloading ? `${reloadLeft.toFixed(1)}s` : (!isLauncher && mag === 0 ? 'R 换弹' : ''));
+
+      const primaryName = p.primaryStats.def.name;
+      const secondaryName = p.secondaryStats.def.name;
+      setHtml(this.el['ws-primary'], `<kbd>1</kbd><span>${escapeHtml(primaryName)}</span>`);
+      setHtml(this.el['ws-secondary'], `<kbd>2</kbd><span>${escapeHtml(secondaryName)}</span>`);
+      this.el['ws-primary'].classList.toggle('active', p.slotIndex === 0);
+      this.el['ws-secondary'].classList.toggle('active', p.slotIndex === 1);
+
+      const launcherClass = p.classId === 'assault' || p.classId === 'engineer';
+      const shortSpec = p.classId === 'assault' ? '榴弹' : p.classId === 'engineer' ? '火箭' : p.classId === 'support' ? '补给箱' : '脉冲扫描';
+      const specReady = launcherClass ? true : p.abilityCooldown <= 0;
+      const rightState = launcherClass ? `${p.specialAmmoPool}` : specReady ? '就绪' : `${Math.ceil(p.abilityCooldown)}s`;
+      setHtml(this.el['eq-spec'], `<kbd>X</kbd><span>${shortSpec}</span><b>${rightState}</b>`);
+      this.el['eq-spec'].classList.toggle('active', launcherClass && p.slotIndex === 2);
+      this.el['eq-spec'].classList.toggle('ready', !launcherClass && specReady);
     }
 
-    // Bottom-right chips
-    (this.el['eq-frag'] as HTMLElement).textContent = `G 手雷 ×${p.fragCount}`;
-    (this.el['eq-tac'] as HTMLElement).textContent = p.classId === 'engineer' ? `4 地雷 ×${p.tacCount}` : `4 烟雾 ×${p.tacCount}`;
-    const cls = CLASSES[p.classId];
-    const specReady = cls.id === 'assault' || cls.id === 'engineer' ? true : p.abilityCooldown <= 0;
-    (this.el['eq-spec'] as HTMLElement).textContent = `[X] ${cls.specialName}${specReady ? '' : ` (${p.abilityCooldown.toFixed(0)}s)`}`;
-    (this.el['eq-spec'] as HTMLElement).classList.toggle('ready', specReady);
+    hudBr.classList.toggle('reloading', reloading);
+    hudBr.classList.toggle('low-ammo', !reloading && mag > 0 && mag / Math.max(1, magSize) <= 0.25 && !p.vehicle);
+    hudBr.classList.toggle('empty-ammo', !reloading && mag <= 0 && !p.vehicle);
+    ammoStatus.classList.toggle('visible', Boolean(ammoStatus.textContent));
+    progressWrap.classList.toggle('hidden', !reloading);
+    if (reloading) {
+      progressFill.style.width = `${clamp((1 - reloadLeft / reloadDur) * 100, 2, 100)}%`;
+    }
 
-    // Prompts (E vehicle / F repair / H medkit / crate hints)
-    const prompts: string[] = [];
-    if (p.vehicle) {
+    setHtml(this.el['eq-frag'], `<kbd>G</kbd><span>手雷</span><b>${p.fragCount}</b>`);
+    setHtml(this.el['eq-tac'], `<kbd>4</kbd><span>${p.classId === 'engineer' ? '地雷' : '烟雾'}</span><b>${p.tacCount}</b>`);
+    this.el['eq-frag'].classList.toggle('depleted', p.fragCount <= 0);
+    this.el['eq-tac'].classList.toggle('depleted', p.tacCount <= 0);
+  }
+
+  private updatePrompts(session: BattleSession): void {
+    const p = session.player;
+    const action: string[] = [];
+    const hints: string[] = [];
+    if (session.mode?.modeId === 'tdm' && session.outOfBoundsTimer > 1.2) {
+      action.push(`<div class="prompt-pill danger">${icon('alert', 13)}<span>离开交战区域 · 返回倒计时 <b>${Math.max(0, 6 - session.outOfBoundsTimer).toFixed(1)}s</b></span></div>`);
+    }
+    if (p.vehicle && p.alive) {
       const v = p.vehicle;
+      if (v.hp < v.maxHp * 0.55) {
+        action.push(`<div class="prompt-pill ${v.repairRate > 0 ? 'good' : 'warn'}">${icon('wrench', 13)}<span>${v.repairRate > 0 ? `维修中 +${Math.round(v.repairRate)}/s` : `按住 <kbd>F</kbd> 应急维修`}</span></div>`);
+      }
       if (v.isAircraft) {
-        prompts.push('[W/S] 前后推力 · [A/D] 平移 · [Space] 爬升 · [Ctrl] 下降 · 鼠标转向');
-        prompts.push('[1] 机炮 / [2] 火箭巢 · [C] 热诱弹 · [V] 视角 · [E] 跳伞');
+        hints.push(`<div class="prompt-pill controls"><kbd>W/S</kbd>推进 <kbd>A/D</kbd>平移 <kbd>Space/Ctrl</kbd>升降 <span class="sep">·</span> <kbd>V</kbd>视角 <kbd>E</kbd>跳伞</div>`);
       } else if (v.type === 'aa' || v.type === 'aa_gun') {
-        prompts.push(v.isStatic ? '[E] 离开炮位 ｜ [V] 视角 ｜ [N] 变倍 ｜ [R] 装填' : '[E] 下车 ｜ [V] 视角 ｜ [N] 变倍 ｜ [R] 装填 · [C] 烟幕');
+        hints.push(`<div class="prompt-pill controls"><kbd>E</kbd>${v.isStatic ? '离开炮位' : '下车'} <kbd>V</kbd>视角 <kbd>N</kbd>变倍 <kbd>R</kbd>装填 <kbd>C</kbd>烟幕</div>`);
       } else {
-        prompts.push('[E] 下车 ｜ [V] 切换第三人称/光学镜 ｜ [R] 切换弹种');
+        hints.push(`<div class="prompt-pill controls"><kbd>E</kbd>下车 <kbd>V</kbd>视角 <kbd>R</kbd>弹种 <kbd>F</kbd>维修 <kbd>C</kbd>烟幕</div>`);
       }
-      if (v.hp < v.maxHp && v.repairRate <= 0 && vehicleSinceHit(session, v) < 5) {
-        prompts.push(`装甲受损：受击/脱战冷却中（${Math.max(0, 5 - vehicleSinceHit(session, v)).toFixed(1)}s 后自动维修）`);
-      }
-      if (v.hp < v.maxHp) prompts.push(`按住 [F] 主动应急维修（当前 ${v.repairRate > 0 ? '+' + Math.round(v.repairRate) + '/s' : '待命'}）`);
-    } else {
-      if (session.nearVehicle) {
-        const nv = session.nearVehicle;
-        prompts.push(`[E] 驾驶 ${nv.armorName}（装甲 ${Math.round(nv.hp / nv.maxHp * 100)}%）`);
-      }
+    } else if (p.alive) {
       const ammoSt = session.ammoSupply.findNearbyStation(p.pos, session.AMMO_STATION_RADIUS);
       if (ammoSt) {
         const cd = session.ammoSupply.getStationCooldownLeft(ammoSt, p.id, session.now, session.AMMO_STATION_COOLDOWN);
-        prompts.push(cd > 0 ? `弹药补给箱冷却中（${Math.ceil(cd)}s）` : '[E] 弹药补给（直接补满全部弹药与投掷物）');
+        action.push(cd > 0
+          ? `<div class="prompt-pill muted"><span>弹药补给冷却 ${Math.ceil(cd)}s</span></div>`
+          : `<div class="prompt-pill action"><kbd>E</kbd><span>弹药补给 · 补满弹药与投掷物</span></div>`);
+      }
+      if (session.nearVehicle) {
+        const nv = session.nearVehicle;
+        action.push(`<div class="prompt-pill action"><kbd>E</kbd><span>驾驶 ${escapeHtml(nv.armorName)} <em>${Math.round(nv.hp / nv.maxHp * 100)}%</em></span></div>`);
       }
       if (session.repairingVehicle && session.playerRepairRate > 0) {
-        prompts.push(`${icon('wrench', 13)}<span>正在维修 ${session.repairingVehicle.armorName} +${Math.round(session.playerRepairRate)}/s</span>`);
+        hints.push(`<div class="prompt-pill good">${icon('wrench', 13)}<span>维修中 +${Math.round(session.playerRepairRate)}/s</span></div>`);
       } else if (session.nearVehicle && session.nearVehicle.hp < session.nearVehicle.maxHp) {
         const nv = session.nearVehicle;
         const sinceHit = vehicleSinceHit(session, nv);
-        prompts.push(p.classId === 'engineer'
-          ? (sinceHit < 2 ? `友车受损：受击保护中（${(2 - sinceHit).toFixed(1)}s 后可维修）` : `${icon('wrench', 13)}<span>靠近自动维修中 · 按住 [F] 加速抢修</span>`)
-          : (sinceHit < 2 ? '友车受损：受击保护中，稍候可抢修' : '[按住 F] 应急维修友方载具（工程兵更快）'));
-      } else if (p.hp < p.maxHp && (p.hpRegenActive || p.medkitHealPool > 0)) {
-        prompts.push(`生命恢复中（${p.stance !== 'stand' ? '蹲/卧姿态回血更快' : '脱战自动回血'}）`);
+        hints.push(sinceHit < 2
+          ? `<div class="prompt-pill muted"><span>装甲受击保护 · ${(2 - sinceHit).toFixed(1)}s 后可维修</span></div>`
+          : `<div class="prompt-pill action">${icon('wrench', 13)}<span>${p.classId === 'engineer' ? '自动维修中 · ' : ''}按住 <kbd>F</kbd> ${p.classId === 'engineer' ? '加速抢修' : '应急维修'}</span></div>`);
       }
     }
-    if (session.mode?.modeId === 'tdm' && session.outOfBoundsTimer > 1.2) {
-      prompts.push(`${icon('alert', 13, 'danger')}<span>你已离开交战区域！请立即返回（${Math.max(0, 6 - session.outOfBoundsTimer).toFixed(1)}s）</span>`);
-    }
-    if (!p.alive && session.state === 'playing') prompts.length = 0;
-    const pb = this.el['prompt-bar'];
-    if (pb.dataset.last !== prompts.join('|')) {
-      pb.dataset.last = prompts.join('|');
-      pb.innerHTML = prompts.map((t) => `<div class="prompt-pill">${t}</div>`).join('');
-    }
+    if (!p.alive && session.state === 'playing') { action.length = 0; hints.length = 0; }
+    const html = [...action.slice(0, 2), ...hints.slice(0, 1)].join('');
+    setHtml(this.el['prompt-bar'], html);
   }
 
   private updateBattleWidgets(s: BattleSession): void {
     const p = s.player;
-    // HP & build
-    (this.el['hp-num'] as HTMLElement).textContent = `${Math.max(0, Math.ceil(p.hp))}`;
-    (this.el['hp-fill'] as HTMLElement).style.width = `${clamp(p.hp, 0, 100)}%`;
-    (this.el['hp-fill'] as HTMLElement).style.background = p.hp < 35 ? '#ef4444' : p.hp < 65 ? '#f59e0b' : '#e2e8f0';
-    (this.el['stance-tag'] as HTMLElement).textContent = p.vehicle ? '载具内' : p.stance === 'stand' ? '立姿' : p.stance === 'crouch' ? '蹲伏' : '卧姿';
-    const medkitEl = this.el['medkit-label'] as HTMLElement;
-    medkitEl.textContent = p.medkitCooldown > 0 && p.hp < p.maxHp ? `[H] 急救包冷却 ${Math.ceil(p.medkitCooldown)}s` : `[H] 急救包 ×${p.medkitCharges}`;
-    medkitEl.style.color = p.medkitCharges <= 0 ? '#94a3b8' : '#4ade80';
-    const regenEl = this.el['hp-regen-label'] as HTMLElement;
-    if (p.medkitHealPool > 0) regenEl.textContent = '急救恢复中…';
-    else if (p.hpRegenActive) regenEl.textContent = `自动回血 +${Math.round(p.hpRegenRate)}/s`;
-    else regenEl.textContent = '';
-    (this.el['build-val'] as HTMLElement).textContent = `${Math.floor(p.buildPoints)}`;
-    (this.el['build-fill'] as HTMLElement).style.width = `${p.buildPoints}%`;
-    (this.el['cls-spec-label'] as HTMLElement).textContent = `军衔：${p.rankName} · 得分 ${p.score}`;
+    setText(this.el['hp-num'], `${Math.max(0, Math.ceil(p.hp))}`);
+    this.el['hp-fill'].style.width = `${clamp(p.hp / Math.max(1, p.maxHp) * 100, 0, 100)}%`;
+    this.el['hp-fill'].style.background = p.hp < 35 ? '#ff5f52' : p.hp < 65 ? WARN : '#eef7ff';
+    setText(this.el['stance-tag'], p.stance === 'stand' ? '站立' : p.stance === 'crouch' ? '蹲伏' : '卧倒');
+    const medkitEl = this.el['medkit-label'];
+    const medkitLabel = p.medkitCooldown > 0 && p.hp < p.maxHp ? `冷却 ${Math.ceil(p.medkitCooldown)}s` : `急救包 ×${p.medkitCharges}`;
+    setHtml(medkitEl, `<kbd>H</kbd> ${medkitLabel}`);
+    medkitEl.classList.toggle('depleted', p.medkitCharges <= 0);
+    medkitEl.classList.toggle('cooldown', p.medkitCooldown > 0 && p.hp < p.maxHp);
+    const regenEl = this.el['hp-regen-label'];
+    setText(regenEl, p.medkitHealPool > 0 ? '+急救恢复' : p.hpRegenActive ? `+${Math.round(p.hpRegenRate)}/s` : '');
+    setText(this.el['build-val'], `${Math.floor(p.buildPoints)}`);
+    this.el['build-fill'].style.width = `${clamp(p.buildPoints, 0, 100)}%`;
+    setText(this.el['cls-spec-label'], `${p.rankName}  ·  ${p.score} 分`);
 
-    // Tickets & timer
     const m = s.mode;
     if (m) {
-      const t0 = Math.ceil(m.teamTickets[0]), t1 = Math.ceil(m.teamTickets[1]);
-      if (m.modeId === 'breakthrough') {
-        const atk = (m as any).attackerTeam as number;
-        const def = atk === 0 ? 1 : 0;
-        (this.el['tk-num-0'] as HTMLElement).textContent = `${Math.ceil(m.teamTickets[atk])}`;
-        (this.el['tk-num-1'] as HTMLElement).textContent = '∞';
-        (this.el['tk-num-0'] as HTMLElement).style.color = atk === 0 ? '#38bdf8' : '#ff6b3d';
-        (this.el['tk-num-1'] as HTMLElement).style.color = def === 0 ? '#38bdf8' : '#ff6b3d';
-        (this.el['tk-bar-0'] as HTMLElement).style.width = `${clamp(m.teamTickets[atk] / 340 * 100, 2, 100)}%`;
-        (this.el['tk-bar-0'] as HTMLElement).style.background = atk === 0 ? '#38bdf8' : '#ff6b3d';
-        (this.el['tk-bar-1'] as HTMLElement).style.width = '100%';
-        (this.el['tk-bar-1'] as HTMLElement).style.background = def === 0 ? '#38bdf8' : '#ff6b3d';
-      } else {
-        const c0 = t0;
-        (this.el['tk-num-0'] as HTMLElement).textContent = `${c0}`;
-        (this.el['tk-num-1'] as HTMLElement).textContent = `${t1}`;
-        (this.el['tk-num-0'] as HTMLElement).style.color = '#38bdf8';
-        (this.el['tk-num-1'] as HTMLElement).style.color = '#ff6b3d';
-        const denom = m.ticketsAreKills ? (m as any).targetKills || 100 : 800;
-        (this.el['tk-bar-0'] as HTMLElement).style.width = `${clamp(c0 / denom * 100, 2, 100)}%`;
-        (this.el['tk-bar-1'] as HTMLElement).style.width = `${clamp(t1 / denom * 100, 2, 100)}%`;
-        (this.el['tk-bar-0'] as HTMLElement).style.background = '#38bdf8';
-        (this.el['tk-bar-1'] as HTMLElement).style.background = '#ff6b3d';
+      const friendlyTeam = s.playerTeam;
+      const enemyTeam = (friendlyTeam === 0 ? 1 : 0) as 0 | 1;
+      const isBt = m.modeId === 'breakthrough';
+      const atk = isBt ? ((m as any).attackerTeam as 0 | 1) : -1;
+      const denom = m.ticketsAreKills ? ((m as any).targetKills || 100) : isBt ? 340 : 800;
+      const sides: [0 | 1, 0 | 1] = [friendlyTeam, enemyTeam];
+      for (let i = 0; i < 2; i++) {
+        const team = sides[i];
+        const unlimited = isBt && team !== atk;
+        const tickets = Math.ceil(m.teamTickets[team]);
+        setText(this.el[`tk-role-${i}`], isBt ? (team === atk ? '进攻' : '防守') : (i === 0 ? '我方' : '敌方'));
+        setText(this.el[`tk-num-${i}`], unlimited ? '∞' : `${tickets}`);
+        this.el[`tk-bar-${i}`].style.width = `${unlimited ? 100 : clamp(tickets / denom * 100, 2, 100)}%`;
       }
 
       const secs = Math.max(0, Math.floor(m.timeRemaining));
-      (this.el['hud-timer'] as HTMLElement).textContent = `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
-      (this.el['hud-timer-lbl'] as HTMLElement).textContent = m.overtime ? '加时激战！' : '剩余时间';
+      setText(this.el['hud-timer'], `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`);
+      setText(this.el['hud-timer-lbl'], m.overtime ? '加时' : m.modeId === 'breakthrough' ? '突破' : m.modeId === 'conquest' ? '征服' : '死斗');
+      this.el['tickets-bar'].classList.toggle('overtime', m.overtime);
 
-      (this.el['mode-goal'] as HTMLElement).textContent = m.getModeDisplayGoal();
-
-      // Breakthrough sector strip
-      if (m.modeId === 'breakthrough') {
-        (this.el['sector-strip'] as HTMLElement).classList.remove('hidden');
+      const friendlyOwned = m.points.filter((pt) => !pt.locked && pt.owner === friendlyTeam).length;
+      const openCount = m.points.filter((pt) => !pt.locked).length;
+      if (isBt) {
         const curSec = (m as any).sectorIndex as number;
-        const html = m.points.map((ps, i) => {
-          if (i % 2 !== 0) return '';
+        const role = s.playerTeam === atk ? '进攻' : '防守';
+        setText(this.el['mode-goal'], `突破战线 · ${role} ${'ABCD'[curSec]} 区`);
+        setText(this.el['mode-control'], `${curSec + 1}/4`);
+      } else if (m.modeId === 'conquest') {
+        setText(this.el['mode-goal'], '全面征服 · 控制多数据点');
+        setText(this.el['mode-control'], `${friendlyOwned}/${openCount || m.points.length}`);
+      } else {
+        setText(this.el['mode-goal'], '全面冲突 · 歼灭敌军');
+        setText(this.el['mode-control'], `${(m as any).targetKills ?? 100} 击杀获胜`);
+      }
+
+      if (isBt) {
+        const curSec = (m as any).sectorIndex as number;
+        this.el['sector-strip'].classList.remove('hidden');
+        const html = [0, 2, 4, 6].map((idx) => {
+          const ps = m.points[idx];
+          if (!ps) return '';
           const secName = 'ABCD'[ps.sectorIndex];
-          const pair = [m.points[i], m.points[i + 1]];
-          const active = ps.sectorIndex === curSec;
-          return `<div class="sector-node ${active ? 'active' : ''}" style="opacity:${ps.sectorIndex > curSec ? 0.5 : 1}">
-            <b>${secName}</b>
-            ${pair.map((pt) => `<span class="sector-pt" style="color:${pt.owner === 0 ? '#38bdf8' : pt.owner === 1 ? '#ff6b3d' : '#cbd5e1'}">${pt.def.label}${pt.locked ? icon('lock', 11) : ''}</span>`).join('')}
-          </div>`;
+          const pair = [m.points[idx], m.points[idx + 1]];
+          const stateCls = ps.sectorIndex === curSec ? 'active' : ps.sectorIndex < curSec ? 'done' : 'future';
+          return `<div class="sector-node ${stateCls}"><b>${secName}</b>${pair.map((pt) => `<span class="sector-pt ${pt.contested ? 'contested' : ''}" style="color:${pt.owner === -1 ? '#cbd5e1' : teamUIColor(pt.owner as 0 | 1, friendlyTeam)}">${pt.def.label}${pt.locked ? icon('lock', 10) : ''}</span>`).join('')}</div>`;
         }).join('');
-        if ((this.el['sector-strip'] as HTMLElement).dataset.last !== html) {
-          (this.el['sector-strip'] as HTMLElement).dataset.last = html;
-          (this.el['sector-strip'] as HTMLElement).innerHTML = html;
+        if (this.el['sector-strip'].dataset.last !== html) {
+          this.el['sector-strip'].dataset.last = html;
+          this.el['sector-strip'].innerHTML = html;
         }
       } else {
-        (this.el['sector-strip'] as HTMLElement).classList.add('hidden');
+        this.el['sector-strip'].classList.add('hidden');
       }
-      // Compact capture status squares + infantry in-zone progress indicator.
-      const pointsForStrip = m.points.length <= 5 ? m.points : m.points.filter((pt: any) => !pt.locked).slice(0, 5);
-      const zonePt = (!p.vehicle && p.alive)
-        ? m.points.find((pt: any) => !pt.locked && Math.hypot(pt.def.x - p.pos.x, pt.def.z - p.pos.z) <= pt.def.radius)
+
+      const curSec = isBt ? ((m as any).sectorIndex as number) : -1;
+      const pointsForStrip = m.modeId === 'breakthrough'
+        ? m.points.filter((pt) => !pt.locked && pt.sectorIndex === curSec)
+        : m.points.slice(0, 5);
+      const zonePt = p.alive
+        ? m.points.find((pt) => !pt.locked && Math.hypot(pt.def.x - p.pos.x, pt.def.z - p.pos.z) <= pt.def.radius)
         : null;
       const capBox = this.el['capture-box'];
       const infBar = this.el['infantry-cap-bar'];
       if (pointsForStrip.length > 0 && p.alive && !s.rangeMode) {
         capBox.classList.remove('hidden');
-        const squaresHtml = pointsForStrip.map((pt: any) => {
-          const ownerCol = pt.owner === 0 ? '#38bdf8' : pt.owner === 1 ? '#ff6b3d' : '#cbd5e1';
-          // Show progress toward capture (fills 0->100 during neutralization too, never drains backwards).
+        const squaresHtml = pointsForStrip.map((pt) => {
+          const ownerCol = pt.owner === -1 ? '#d8e2ec' : teamUIColor(pt.owner as 0 | 1, friendlyTeam);
           const rawProg = pt.owner !== -1 && pt.owner !== pt.capTeam ? 100 - pt.capAmount : pt.capAmount;
           const prog = clamp(rawProg, 0, 100);
-          const barCol = pt.contested ? '#f87171' : (pt.capTeam === 0 ? '#38bdf8' : pt.capTeam === 1 ? '#ff6b3d' : '#cbd5e1');
-          const borderCol = pt.contested ? '#f87171' : ownerCol;
+          const barCol = pt.contested ? '#ff6b57' : pt.capTeam === friendlyTeam ? FRIENDLY : pt.capTeam >= 0 ? teamUIColor(pt.capTeam as 0 | 1, friendlyTeam) : '#cbd5e1';
+          const borderCol = pt.contested ? '#ff6b57' : ownerCol;
           const showPct = pt.contested || (prog > 0.4 && prog < 99.6);
           const cls = 'cap-square' + (pt.contested ? ' contested' : '') + (pt.locked ? ' locked' : '') + (zonePt === pt ? ' in-zone' : '');
-          return `<div class="${cls}" style="border-color:${borderCol}" title="${pt.def.label} 占领进度 ${Math.round(prog)}%">
+          return `<div class="${cls}" style="border-color:${borderCol}" title="${pt.def.label} · ${Math.round(prog)}%">
             <span class="cap-sq-fill" style="height:${prog.toFixed(1)}%;background:${barCol}"></span>
-            <span class="cap-sq-label" style="color:${ownerCol};font-size:${showPct ? 11 : 13}px;margin-bottom:0">${pt.def.label}</span>
+            <span class="cap-sq-label" style="color:${ownerCol};font-size:${showPct ? '10px' : '12px'}">${pt.def.label}</span>
             ${showPct ? `<span class="cap-sq-pct">${Math.round(prog)}%</span>` : ''}
             <span class="cap-sq-track"><i style="width:${prog.toFixed(1)}%;background:${barCol}"></i></span>
           </div>`;
@@ -717,32 +788,31 @@ export class HUD {
           stripEl.innerHTML = squaresHtml;
         }
 
-        // Infantry-only slim capture progress readout while standing on foot inside a capture zone.
         if (zonePt) {
           infBar.classList.remove('hidden');
-          let progI = 0, statusI = '', colI = '#38bdf8';
+          let progI = 0, statusI = '', colI = FRIENDLY;
           if (zonePt.owner === p.team) {
             progI = clamp(zonePt.capAmount, 0, 100);
             statusI = zonePt.contested ? '争夺中 · 据点受袭' : zonePt.capAmount < 99.5 ? '恢复己方控制' : '己方已控制';
-            colI = zonePt.contested ? '#f87171' : '#38bdf8';
+            colI = zonePt.contested ? '#ff6b57' : FRIENDLY;
           } else if (zonePt.owner !== -1) {
             progI = clamp(100 - zonePt.capAmount, 0, 100);
             statusI = zonePt.contested ? '争夺中 · 压制暂停' : '压制敌军进度';
-            colI = zonePt.contested ? '#f87171' : '#38bdf8';
+            colI = zonePt.contested ? '#ff6b57' : FRIENDLY;
           } else if (zonePt.capTeam !== p.team && zonePt.capAmount > 0.5) {
             progI = clamp(100 - zonePt.capAmount, 0, 100);
             statusI = zonePt.contested ? '争夺中 · 进度暂停' : '清除敌方进度';
-            colI = zonePt.contested ? '#f87171' : '#fbbf24';
+            colI = zonePt.contested ? '#ff6b57' : WARN;
           } else {
             progI = clamp(zonePt.capAmount, 0, 100);
             statusI = zonePt.contested ? '争夺中 · 进度暂停' : '正在占领';
-            colI = zonePt.contested ? '#f87171' : '#38bdf8';
+            colI = zonePt.contested ? '#ff6b57' : FRIENDLY;
           }
-          this.el['ic-label'].textContent = `${zonePt.def.label} · ${statusI}`;
-          this.el['ic-pct'].textContent = `${Math.round(progI)}%`;
-          const fillEl = this.el['ic-fill'];
-          fillEl.style.width = `${progI.toFixed(1)}%`;
-          fillEl.style.background = colI;
+          setText(this.el['ic-label'], `${zonePt.def.label} · ${statusI}`);
+          setText(this.el['ic-pct'], `${Math.round(progI)}%`);
+          this.el['ic-fill'].style.width = `${progI.toFixed(1)}%`;
+          this.el['ic-fill'].style.background = colI;
+          infBar.classList.toggle('contested', zonePt.contested);
         } else {
           infBar.classList.add('hidden');
         }
@@ -750,112 +820,130 @@ export class HUD {
         capBox.classList.add('hidden');
         infBar.classList.add('hidden');
       }
-      // Keep compass and pointer-lock hint neatly below the compact strip.
-      const compassTop = Math.max(108, this.el['hud-top-box'].offsetHeight + 14);
-      (this.el['compass-canvas'] as HTMLElement).style.top = `${compassTop}px`;
-      this.el['lock-hint'].style.top = `${compassTop + 32}px`;
+
+      const topRect = this.el['hud-top-box'].getBoundingClientRect();
+      this.compassTop = Math.max(96, topRect.bottom + 7);
+      this.el['compass-canvas'].style.top = `${this.compassTop}px`;
+      this.root.style.setProperty('--compass-bottom', `${this.compassTop + 32}px`);
     }
 
-    // Vehicle panel
     const vp = this.el['veh-panel'];
     if (p.vehicle) {
       vp.classList.remove('hidden');
       const v = p.vehicle;
-      (this.el['veh-name'] as HTMLElement).textContent = v.armorName;
+      setText(this.el['veh-name'], v.armorName);
       const agl = Math.max(0, Math.round(v.pos.y - s.map.heightAt(v.pos.x, v.pos.z)));
-      (this.el['veh-speed'] as HTMLElement).textContent = v.isAircraft
+      setText(this.el['veh-speed'], v.isAircraft
         ? `${Math.round(Math.hypot(v.velAir.x, v.velAir.z) * 3.6)} km/h · 高 ${agl}m`
-        : v.isStatic ? '固定炮位' : `${Math.round(Math.abs(v.speed) * 3.6)} km/h`;
-      (this.el['veh-hp-bar'] as HTMLElement).style.width = `${clamp(v.hp / v.maxHp * 100, 0, 100)}%`;
-      (this.el['veh-hp-bar'] as HTMLElement).style.background = v.repairRate > 0 ? '#4ade80' : v.hp / v.maxHp < 0.3 ? '#ef4444' : v.hp / v.maxHp < 0.6 ? '#f59e0b' : '#38bdf8';
-      const vri = this.el['veh-repair-info'] as HTMLElement;
-      if (v.repairRate > 0) { vri.textContent = `维修中 +${Math.round(v.repairRate)} HP/s`; vri.style.color = '#4ade80'; }
+        : v.isStatic ? '固定炮位' : `${Math.round(Math.abs(v.speed) * 3.6)} km/h`);
+      const ratio = v.hp / Math.max(1, v.maxHp);
+      this.el['veh-hp-bar'].style.width = `${clamp(ratio * 100, 0, 100)}%`;
+      this.el['veh-hp-bar'].style.background = v.repairRate > 0 ? '#63d7a3' : ratio < 0.3 ? '#ff5f52' : ratio < 0.6 ? WARN : FRIENDLY;
+      const vri = this.el['veh-repair-info'];
+      if (v.repairRate > 0) { setText(vri, `维修 +${Math.round(v.repairRate)} HP/s`); vri.dataset.tone = 'good'; }
       else if (v.hp < v.maxHp) {
         const sh = Math.max(0, s.now - v.lastDamageTime);
-        vri.textContent = sh < 2 ? `刚受击：${(2 - sh).toFixed(1)}s 后可维修` : '按住 [F] 应急维修 · 减速停车可自动回血';
-        vri.style.color = '#fbbf24';
-      } else { vri.textContent = '装甲完好'; vri.style.color = '#64748b'; }
+        setText(vri, sh < 2 ? `受击保护 ${(2 - sh).toFixed(1)}s` : '按住 F 应急维修');
+        vri.dataset.tone = 'warn';
+      } else { setText(vri, '装甲完好'); vri.dataset.tone = 'ok'; }
       const showReload = v.mainReload > 0 && (v.weaponMode === 0 ? v.reloadWeaponMode === 0 : v.reloadWeaponMode === 1 || v.type === 'mbt');
-      const rl = showReload ? (1 - v.mainReload / v.mainReloadDuration) * 100 : 100;
-      (this.el['veh-reload-bar'] as HTMLElement).style.width = `${clamp(rl, 0, 100)}%`;
-      (this.el['veh-wep1'] as HTMLElement).style.color = v.weaponMode === 0 ? '#fbbf24' : '#cbd5e1';
-      (this.el['veh-wep1'] as HTMLElement).textContent = v.type === 'mbt' ? `[1] 主炮 ${v.heMode ? 'HE' : 'AP'}`
-        : v.type === 'ifv' ? `[1] 30mm机炮 (${v.beltAmmo})`
-        : v.type === 'heli' ? `[1] 机炮 (${v.beltAmmo})`
-        : v.type === 'aa' ? `[1] 25mm (${v.beltAmmo})` : `[1] 57mm (${v.beltAmmo})`;
-      (this.el['veh-wep2'] as HTMLElement).style.color = v.weaponMode === 1 ? '#fbbf24' : '#cbd5e1';
-      (this.el['veh-wep2'] as HTMLElement).textContent = (v.type === 'mbt' || v.type === 'ifv') ? `[2] 机枪 ${v.coaxMag}`
-        : v.type === 'heli' ? `[2] 火箭 ${v.coaxMag}` : `[2] 导弹 ${v.coaxMag}`;
-      (this.el['veh-smoke'] as HTMLElement).textContent = v.isAircraft
-        ? (v.smokeCooldown > 0 ? `[C] 热诱 ${v.smokeCooldown.toFixed(0)}s` : '[C] 热诱弹就绪')
-        : `[C] 烟幕×${v.smokeCharges}`;
+      const rl = showReload ? (1 - v.mainReload / Math.max(0.1, v.mainReloadDuration)) * 100 : 100;
+      this.el['veh-reload-bar'].style.width = `${clamp(rl, 0, 100)}%`;
+      this.el['veh-wep1'].classList.toggle('active', v.weaponMode === 0);
+      this.el['veh-wep2'].classList.toggle('active', v.weaponMode === 1);
+      setText(this.el['veh-wep1'], v.type === 'mbt' ? `1 主炮 ${v.heMode ? 'HE' : 'AP'}`
+        : v.type === 'ifv' ? `1 机炮 ${v.beltAmmo}`
+        : v.type === 'heli' ? `1 机炮 ${v.beltAmmo}`
+        : v.type === 'aa' ? `1 25mm ${v.beltAmmo}` : `1 57mm ${v.beltAmmo}`);
+      setText(this.el['veh-wep2'], (v.type === 'mbt' || v.type === 'ifv') ? `2 机枪 ${v.coaxMag}`
+        : v.type === 'heli' ? `2 火箭 ${v.coaxMag}` : `2 导弹 ${v.coaxMag}`);
+      setText(this.el['veh-smoke'], v.isAircraft
+        ? (v.smokeCooldown > 0 ? `C 热诱 ${v.smokeCooldown.toFixed(0)}s` : 'C 热诱就绪')
+        : `C 烟幕×${v.smokeCharges}`);
     } else {
       vp.classList.add('hidden');
     }
 
     this.drawMinimap(s);
     this.drawCompass(s);
-    (this.el['minimap-cap'] as HTMLElement).textContent = `${s.map.name} · 蓝友红敌 · 黄标弹药`;
+    setText(this.el['minimap-cap'], s.map.name);
   }
 
   private drawMinimap(s: BattleSession): void {
     const ctx = this.minimapCtx;
-    const w = 212, h = 212, cx = w / 2, cy = h / 2;
+    const w = this.minimapCtx.canvas.width, h = this.minimapCtx.canvas.height;
+    const cx = w / 2, cy = h / 2;
     const p = s.player;
+    const scale = 0.8; // px per meter -> ~140m half-view
+    const edgeR = w / 2 - 15;
     ctx.clearRect(0, 0, w, h);
     ctx.save();
-    // Rounded-square radar viewport (corners masked by canvas border-radius)
     ctx.beginPath(); ctx.rect(0, 0, w, h); ctx.clip();
-    ctx.fillStyle = '#16212d';
+    ctx.fillStyle = '#101b26';
     ctx.fillRect(0, 0, w, h);
 
-    // Draw cached map background scaled & translated around player
-    const scale = 0.95; // px per meter
     const bgHalf = this.mapBgHalf;
-    const mapPx = s.player.pos.x + bgHalf, mapPz = s.player.pos.z + bgHalf;
     if (this.mapBgCanvas) {
       const bgScale = this.mapBgCanvas.width / (bgHalf * 2);
-      const srcHalfPx = 108 / scale * bgScale;
-      ctx.drawImage(this.mapBgCanvas, mapPx - srcHalfPx, mapPz - srcHalfPx, srcHalfPx * 2, srcHalfPx * 2, cx - 108, cy - 108, 216, 216);
+      const srcHalfPx = (w / 2) / scale * bgScale;
+      ctx.drawImage(this.mapBgCanvas, p.pos.x + bgHalf - srcHalfPx, p.pos.z + bgHalf - srcHalfPx, srcHalfPx * 2, srcHalfPx * 2, 0, 0, w, h);
     }
 
-    // Smoke zones visual
+    // Fine tactical grid and 50m range ring.
+    ctx.strokeStyle = 'rgba(190, 216, 236, 0.065)';
+    ctx.lineWidth = 1;
+    for (let g = (cx % 32); g < w; g += 32) { ctx.beginPath(); ctx.moveTo(g, 0); ctx.lineTo(g, h); ctx.stroke(); }
+    for (let g = (cy % 32); g < h; g += 32) { ctx.beginPath(); ctx.moveTo(0, g); ctx.lineTo(w, g); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(210, 230, 245, 0.14)';
+    ctx.beginPath(); ctx.arc(cx, cy, 50 * scale, 0, Math.PI * 2); ctx.stroke();
+
+    if (s.mode?.modeId === 'tdm') {
+      const b = s.map.tdmBounds;
+      ctx.strokeStyle = 'rgba(255, 112, 77, 0.75)';
+      ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+      ctx.strokeRect(cx + (b.minX - p.pos.x) * scale, cy + (b.minZ - p.pos.z) * scale, (b.maxX - b.minX) * scale, (b.maxZ - b.minZ) * scale);
+      ctx.setLineDash([]);
+    }
+
     for (const sm of s.fx.smokeZones) {
       const sx = cx + (sm.x - p.pos.x) * scale, sy = cy + (sm.z - p.pos.z) * scale;
-      ctx.fillStyle = 'rgba(226,232,240,0.3)';
+      ctx.fillStyle = 'rgba(220,230,240,0.24)';
       ctx.beginPath(); ctx.arc(sx, sy, sm.radius * scale, 0, Math.PI * 2); ctx.fill();
     }
 
-    // Capture points
     if (s.mode) {
       for (const ps of s.mode.points) {
+        if (ps.locked) continue;
         let dx = (ps.def.x - p.pos.x) * scale, dz = (ps.def.z - p.pos.z) * scale;
         const d = Math.hypot(dx, dz);
         let clamped = false;
-        if (d > 92) { dx = (dx / d) * 92; dz = (dz / d) * 92; clamped = true; }
+        if (d > edgeR) { dx = (dx / d) * edgeR; dz = (dz / d) * edgeR; clamped = true; }
         const px = cx + dx, py = cy + dz;
-        const col = ps.owner === -1 ? '#cbd5e1' : ps.owner === p.team ? '#38bdf8' : '#ff6b3d';
-        ctx.fillStyle = clamped ? 'rgba(10,16,24,0.85)' : `${col}30`;
-        ctx.strokeStyle = ps.contested ? (Math.floor(performance.now() / 250) % 2 === 0 ? '#ffffff' : col) : col;
-        ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.arc(px, py, ps.locked ? 6 : 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        ctx.fillStyle = ps.locked ? '#64748b' : col;
-        ctx.font = 'bold 11px sans-serif';
+        const col = ps.owner === -1 ? '#dce6f0' : teamUIColor(ps.owner as 0 | 1, p.team);
+        ctx.fillStyle = clamped ? 'rgba(9,17,26,0.92)' : 'rgba(9,17,26,0.78)';
+        ctx.strokeStyle = ps.contested ? (Math.floor(performance.now() / 260) % 2 === 0 ? '#ffffff' : ENEMY) : col;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(px, py, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = col;
+        ctx.font = `700 ${ps.def.label.length > 1 ? 9 : 11}px Consolas, sans-serif`;
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-        ctx.fillText(ps.locked ? '·' : ps.def.label, px, py + 0.5);
+        ctx.fillText(ps.def.label, px, py + 0.5);
       }
     }
 
-    // Teammates
+    // Friendly chevrons point along movement/heading so squad flow reads instantly.
     for (const sol of s.soldiers) {
       if (!sol.alive || sol.isPlayer || sol.team !== p.team) continue;
       const dx = (sol.pos.x - p.pos.x) * scale, dz = (sol.pos.z - p.pos.z) * scale;
-      if (dx * dx + dz * dz > 102 * 102) continue;
-      ctx.fillStyle = '#38bdf8';
-      ctx.beginPath(); ctx.arc(cx + dx, cy + dz, 2.6, 0, Math.PI * 2); ctx.fill();
+      if (dx * dx + dz * dz > (w / 2 - 8) ** 2) continue;
+      ctx.save();
+      ctx.translate(cx + dx, cy + dz); ctx.rotate(-sol.yaw);
+      ctx.fillStyle = FRIENDLY;
+      ctx.beginPath(); ctx.moveTo(0, -4); ctx.lineTo(3, 3); ctx.lineTo(0, 1.5); ctx.lineTo(-3, 3); ctx.closePath(); ctx.fill();
+      ctx.restore();
     }
 
-    // Enemies visible on radar: gunshot blips, scanned enemies, or close to friendly squad
+    // Enemy diamonds distinguish hostile shape from friendly chevrons (colorblind-safe).
     for (const sol of s.soldiers) {
       if (!sol.alive || sol.team === p.team) continue;
       const scanned = sol.scanRevealUntil > s.now;
@@ -871,86 +959,98 @@ export class HUD {
       }
       if (!scanned && !nearAlly && !inBlip) continue;
       const dx = (sol.pos.x - p.pos.x) * scale, dz = (sol.pos.z - p.pos.z) * scale;
-      if (dx * dx + dz * dz > 102 * 102) continue;
-      ctx.fillStyle = scanned ? '#fbbf24' : '#ff4d2e';
-      ctx.beginPath(); ctx.arc(cx + dx, cy + dz, scanned ? 4 : 3, 0, Math.PI * 2); ctx.fill();
+      if (dx * dx + dz * dz > (w / 2 - 8) ** 2) continue;
+      const r = scanned ? 4.4 : 3.5;
+      ctx.save(); ctx.translate(cx + dx, cy + dz); ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = scanned ? WARN : ENEMY;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+      if (scanned) { ctx.strokeStyle = '#fff3c4'; ctx.lineWidth = 1; ctx.strokeRect(-r - 1.5, -r - 1.5, r * 2 + 3, r * 2 + 3); }
+      ctx.restore();
     }
 
-    // Vehicles icons (circle+cross = helicopter, white-rimmed square = fixed AA, square = ground armor)
     for (const v of s.vehicles) {
-      if (!v.alive) continue;
+      if (!v.alive || v === p.vehicle) continue;
       const dx = (v.pos.x - p.pos.x) * scale, dz = (v.pos.z - p.pos.z) * scale;
-      if (dx * dx + dz * dz > 105 * 105) continue;
+      if (dx * dx + dz * dz > (w / 2 - 8) ** 2) continue;
       const px = cx + dx, py = cy + dz;
-      const col = v.team === p.team ? '#60a5fa' : '#ef4444';
-      ctx.fillStyle = col;
-      if (v.isAircraft) {
+      const uncrewed = !v.driver && !v.playerControlled;
+      ctx.fillStyle = uncrewed ? '#d8e2ee' : teamUIColor(v.team, p.team);
+      if (uncrewed) {
+        ctx.fillRect(px - 3.6, py - 3.6, 7.2, 7.2);
+        ctx.strokeStyle = '#0b131c'; ctx.lineWidth = 1.2;
+        ctx.strokeRect(px - 3.6, py - 3.6, 7.2, 7.2);
+      } else if (v.isAircraft) {
         ctx.beginPath(); ctx.arc(px, py, 4.2, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.4;
+        ctx.strokeStyle = '#0b131c'; ctx.lineWidth = 1.4;
         ctx.beginPath(); ctx.moveTo(px - 4.5, py); ctx.lineTo(px + 4.5, py); ctx.moveTo(px, py - 4.5); ctx.lineTo(px, py + 4.5); ctx.stroke();
       } else {
-        ctx.fillRect(px - 3, py - 3, 6, 6);
-        if (v.isStatic) {
-          ctx.strokeStyle = '#f8fafc'; ctx.lineWidth = 1.2;
-          ctx.strokeRect(px - 3.5, py - 3.5, 7, 7);
-        }
+        ctx.fillRect(px - 3.2, py - 3.2, 6.4, 6.4);
+        if (v.isStatic) { ctx.strokeStyle = '#f8fafc'; ctx.lineWidth = 1; ctx.strokeRect(px - 4.4, py - 4.4, 8.8, 8.8); }
       }
     }
 
-    // Ammo resupply station markers (amber squares)
     for (const st of s.ammoSupply.stations) {
       const dx = (st.pos.x - p.pos.x) * scale, dz = (st.pos.z - p.pos.z) * scale;
-      if (dx * dx + dz * dz > 102 * 102) continue;
-      ctx.fillStyle = '#fbbf24';
+      if (dx * dx + dz * dz > (w / 2 - 10) ** 2) continue;
+      ctx.fillStyle = WARN;
       ctx.fillRect(cx + dx - 3, cy + dz - 3, 6, 6);
-      ctx.strokeStyle = '#1f2937';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = '#101b26'; ctx.lineWidth = 1;
       ctx.strokeRect(cx + dx - 3, cy + dz - 3, 6, 6);
     }
-
     ctx.restore();
 
-    // View cone & player triangle in center (forward is -Z when yaw = 0)
+    // Player cone and crisp white arrow.
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(-p.yaw); // canvas rotation positive clockwise: player yaw positive turns left (-X); rotate canvas by -yaw? check: yaw=0 -> north up (0,-1); yaw=PI/2 (facing -X west) -> canvas rotate -PI/2 rotates (0,-1) to (-1,0)? canvas rotate(θ): x'=x cosθ - y sinθ; for (0,-1), θ=-PI/2: x' = -(-1)*sin(-PI/2) = -1 -> (-1,0) west! correct!
-    const grad = ctx.createRadialGradient(0, 0, 5, 0, 0, 60);
-    grad.addColorStop(0, 'rgba(255,255,255,0.24)');
-    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.rotate(-p.yaw);
+    const grad = ctx.createRadialGradient(0, 0, 4, 0, 0, 68);
+    grad.addColorStop(0, 'rgba(120,205,255,0.28)');
+    grad.addColorStop(1, 'rgba(120,205,255,0)');
     ctx.fillStyle = grad;
-    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 60, -Math.PI * 0.82, -Math.PI * 0.18); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#fbbf24';
-    ctx.strokeStyle = '#000';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(0, -7); ctx.lineTo(5, 6); ctx.lineTo(0, 3); ctx.lineTo(-5, 6); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 68, -Math.PI * 0.8, -Math.PI * 0.2); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#07111c';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(0, -7.5); ctx.lineTo(5.5, 6); ctx.lineTo(0, 3); ctx.lineTo(-5.5, 6); ctx.closePath(); ctx.fill(); ctx.stroke();
     ctx.restore();
+
+    ctx.strokeStyle = 'rgba(150, 200, 235, 0.32)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(0.75, 0.75, w - 1.5, h - 1.5);
   }
 
   private drawCompass(s: BattleSession): void {
     const ctx = this.compassCtx;
-    ctx.clearRect(0, 0, 380, 28);
-    ctx.fillStyle = 'rgba(8, 13, 20, 0.42)';
-    ctx.fillRect(0, 0, 380, 28);
+    const w = ctx.canvas.width, h = ctx.canvas.height, mid = w / 2;
+    ctx.clearRect(0, 0, w, h);
+    const bg = ctx.createLinearGradient(0, 0, w, 0);
+    bg.addColorStop(0, 'rgba(8,15,24,0)');
+    bg.addColorStop(0.16, 'rgba(8,15,24,0.62)');
+    bg.addColorStop(0.84, 'rgba(8,15,24,0.62)');
+    bg.addColorStop(1, 'rgba(8,15,24,0)');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = 'rgba(205, 228, 245, 0.2)';
+    ctx.fillRect(24, 18.5, w - 48, 1);
 
-    // Heading: camYaw = 0 -> facing North (-Z). Bearing degrees: bearing = (-camYaw / DEG2RAD) % 360
     const headingDeg = ((-s.camYaw / DEG2RAD) % 360 + 360) % 360;
-    const degPerPx = 110 / 380;
-    ctx.font = 'bold 10px sans-serif';
+    const degPerPx = 110 / w;
+    ctx.font = '700 10px Consolas, sans-serif';
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
 
     const labels: Record<number, string> = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
     for (let deg = 0; deg < 360; deg += 15) {
       let diff = deg - headingDeg;
       while (diff > 180) diff -= 360;
       while (diff < -180) diff += 360;
-      if (Math.abs(diff) > 55) continue;
-      const x = 190 + diff / degPerPx;
-      ctx.fillStyle = labels[deg] ? '#fbbf24' : 'rgba(226,232,240,0.55)';
-      if (labels[deg]) ctx.fillText(labels[deg], x, 11);
-      else ctx.fillRect(x - 0.5, 14, 1, 5);
+      if (Math.abs(diff) > 54) continue;
+      const x = mid + diff / degPerPx;
+      ctx.fillStyle = labels[deg] ? (deg === 0 ? FRIENDLY : '#eef6ff') : 'rgba(210,225,238,0.48)';
+      if (labels[deg]) ctx.fillText(labels[deg], x, 10);
+      else ctx.fillRect(x - 0.5, 13, 1, deg % 45 === 0 ? 5 : 3);
     }
 
-    // Point markers on compass
     if (s.mode) {
       for (const ps of s.mode.points) {
         if (ps.locked) continue;
@@ -959,12 +1059,27 @@ export class HUD {
         let diff = bearing - headingDeg;
         while (diff > 180) diff -= 360;
         while (diff < -180) diff += 360;
-        if (Math.abs(diff) > 52) continue;
-        const x = 190 + diff / degPerPx;
-        ctx.fillStyle = ps.owner === -1 ? '#e2e8f0' : ps.owner === s.playerTeam ? '#38bdf8' : '#ff6b3d';
-        ctx.font = 'bold 10px sans-serif';
-        ctx.fillText(ps.def.label, x, 25);
+        const col = ps.contested ? ENEMY : ps.owner === -1 ? '#e4edf6' : teamUIColor(ps.owner as 0 | 1, s.playerTeam);
+        if (Math.abs(diff) > 52) {
+          const edgeX = diff < 0 ? 14 : w - 14;
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.moveTo(edgeX + (diff < 0 ? -3 : 3), 25);
+          ctx.lineTo(edgeX - (diff < 0 ? 2 : -2), 22);
+          ctx.lineTo(edgeX - (diff < 0 ? 2 : -2), 28);
+          ctx.closePath(); ctx.fill();
+          continue;
+        }
+        const x = mid + diff / degPerPx;
+        ctx.fillStyle = col;
+        ctx.fillRect(x - 8, 21, 16, 10);
+        ctx.fillStyle = '#0b1420';
+        ctx.font = '700 8.5px Consolas, sans-serif';
+        ctx.fillText(ps.def.label, x, 26.3);
       }
     }
+
+    ctx.fillStyle = FRIENDLY;
+    ctx.beginPath(); ctx.moveTo(mid, 0); ctx.lineTo(mid + 4.5, 5); ctx.lineTo(mid - 4.5, 5); ctx.closePath(); ctx.fill();
   }
 }

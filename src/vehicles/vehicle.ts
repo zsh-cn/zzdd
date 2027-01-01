@@ -51,6 +51,8 @@ export class Vehicle {
   lastWeaponFireTime = -100; // game time of last offensive weapon shot (pauses home airspace protection)
   aaThreatUntil = 0; // HUD warning window while an enemy AI AA gunner is tracking this aircraft
   aaThreatDist = 0; // distance to the AA threat for HUD display
+  aiDmgWindowStart = -10; // rolling 2s window for attenuating saturated AI crossfire on player helicopter
+  aiDmgWindowAccum = 0;
 
   driver: Soldier | null = null; // soldier sitting in driver seat (player or bot)
   playerControlled = false;
@@ -79,11 +81,19 @@ export class Vehicle {
 
   // AI navigation
   aiGoal = new THREE.Vector3();
+  aiGoalKey = '';
+  aiGoalReevalTimer = 0;
+  aiHoldTimer = 0;
+  aiPath: { x: number; z: number }[] = [];
+  aiPathIndex = 0;
+  aiTargetVehId = -1;
+  aiRamCooldown = 0;
   aiRepathTimer = 0;
   aiStuckTimer = 0;
   aiReverseTimer = 0;
   aiDetourTimer = 0;
   aiDetourDir = 1;
+  aiStuckTimeNoProgress = 0;
   aiEscapeSteer = 1;
   aiFireCooldown = 1;
   aiMissileCooldown = 4;
@@ -145,17 +155,18 @@ export class Vehicle {
     this.type = type;
     this.team = team;
     this.pad = { ...pad };
+    // Reinforced armor package: higher base hull HP across all vehicles (better survivability under fire).
     switch (type) {
       case 'mbt':
-        this.maxHp = 1250; this.baseReloadDuration = 3.4; this.beltMax = 1; this.coaxMagMax = 150; break;
+        this.maxHp = 1680; this.baseReloadDuration = 3.4; this.beltMax = 1; this.coaxMagMax = 150; break;
       case 'ifv':
-        this.maxHp = 720; this.baseReloadDuration = 4.5; this.beltMax = 60; this.coaxMagMax = 150; break;
+        this.maxHp = 980; this.baseReloadDuration = 4.5; this.beltMax = 60; this.coaxMagMax = 150; break;
       case 'heli':
-        this.maxHp = 960; this.baseReloadDuration = 4.0; this.beltMax = 45; this.coaxMagMax = 16; break;
+        this.maxHp = 1200; this.baseReloadDuration = 4.0; this.beltMax = 45; this.coaxMagMax = 16; break;
       case 'aa':
-        this.maxHp = 680; this.baseReloadDuration = 4.2; this.beltMax = 80; this.coaxMagMax = 4; break;
+        this.maxHp = 920; this.baseReloadDuration = 4.2; this.beltMax = 80; this.coaxMagMax = 4; break;
       case 'aa_gun':
-        this.maxHp = 700; this.baseReloadDuration = 4.4; this.beltMax = 40; this.coaxMagMax = 4; break;
+        this.maxHp = 960; this.baseReloadDuration = 4.4; this.beltMax = 40; this.coaxMagMax = 4; break;
     }
     this.hp = this.maxHp;
     this.mainReloadDuration = this.baseReloadDuration;
@@ -171,6 +182,7 @@ export class Vehicle {
   private scene: THREE.Scene;
 
   resetAtPad(): void {
+    this.team = this.pad.team; // restored to pad/neutral spawn identity on fresh respawn
     this.pos.set(this.pad.x, 0, this.pad.z);
     this.yaw = this.pad.yaw;
     this.turretYaw = this.pad.yaw;
@@ -188,6 +200,14 @@ export class Vehicle {
     this.aiMissileCooldown = 4 + (this.id % 5);
     this.aiBurstLeft = 0;
     this.aiBurstPause = 0;
+    this.aiPath = [];
+    this.aiPathIndex = 0;
+    this.aiRepathTimer = 0;
+    this.aiGoalKey = '';
+    this.aiGoalReevalTimer = 0;
+    this.aiHoldTimer = 0;
+    this.aiRamCooldown = 0;
+    this.aiStuckTimeNoProgress = 0;
     this.wreckFallAcc = 0;
     this.wreckLandedExploded = false;
     this.flareTimer = 0;
@@ -199,6 +219,8 @@ export class Vehicle {
     this.lastWeaponFireTime = -100;
     this.aaThreatUntil = 0;
     this.aaThreatDist = 0;
+    this.aiDmgWindowStart = -10;
+    this.aiDmgWindowAccum = 0;
     this.wreckTimer = 0;
     this.respawnTimer = 0;
     this.driver = null;
@@ -273,7 +295,7 @@ export class Vehicle {
       case 'ifv': hw = 1.7; hl = 3.45; h = 2.95; break;
       case 'aa': hw = 1.85; hl = 3.45; h = 3.3; break;
       case 'aa_gun': hw = 1.35; hl = 1.35; h = 2.8; break;
-      case 'heli': hw = 3.2; hl = 5.8; czLocal = 2.0; yOff = 0.0; h = 4.4; break;
+      case 'heli': hw = 2.5; hl = 4.8; czLocal = 0.8; yOff = 0.25; h = 3.5; break;
     }
     const sinY = Math.sin(this.yaw), cosY = Math.cos(this.yaw);
     res.cx = this.pos.x + sinY * czLocal;
@@ -454,6 +476,7 @@ export class Vehicle {
   }
 
   tickTimers(dt: number): void {
+    if (this.aiRamCooldown > 0) this.aiRamCooldown -= dt;
     if (this.mainCooldown > 0) this.mainCooldown -= dt;
     if (this.mainReload > 0) {
       this.mainReload -= dt;

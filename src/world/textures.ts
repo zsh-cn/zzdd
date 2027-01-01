@@ -20,7 +20,7 @@ export function getSurfaceTexture(kind: string): THREE.CanvasTexture {
   const rng = new RNG(kind.length * 991 + kind.charCodeAt(0) * 31);
 
   if (kind === 'concrete' || kind === 'concreteDark') {
-    ctx.fillStyle = kind === 'concrete' ? '#9a9c98' : '#6e716e';
+    ctx.fillStyle = kind === 'concrete' ? '#8b8e8b' : '#686b68';
     ctx.fillRect(0, 0, 256, 256);
     for (let i = 0; i < 2400; i++) {
       const g = Math.floor(rng.range(80, 175));
@@ -147,6 +147,7 @@ export function getBoxMaterial(surface: string, color: number | string = 0xfffff
       return clone;
     })();
     m = new THREE.MeshStandardMaterial({ map: tex, color, roughness, metalness: surface.includes('metal') ? 0.35 : 0.05 });
+    m.userData.shared = true; // globally cached: must never be disposed by per-object teardown
     matCache.set(key, m);
   }
   return m;

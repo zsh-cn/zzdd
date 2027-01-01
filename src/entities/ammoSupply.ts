@@ -39,11 +39,15 @@ export class AmmoSupplyManager {
   private ringGeo = new THREE.RingGeometry(1.15, 1.38, 28);
   private packBoxGeo = new THREE.BoxGeometry(0.42, 0.24, 0.32);
   private packStripeGeo = new THREE.BoxGeometry(0.44, 0.07, 0.34);
+  private sideCanGeo = new THREE.BoxGeometry(0.36, 0.3, 0.52);
+  private postGeo = new THREE.CylinderGeometry(0.035, 0.045, 1.65, 6);
+  private lampGeo = new THREE.BoxGeometry(0.2, 0.16, 0.2);
 
   private oliveMat = new THREE.MeshStandardMaterial({ color: 0x4b5738, roughness: 0.78, metalness: 0.25 });
   private lidMat = new THREE.MeshStandardMaterial({ color: 0x384229, roughness: 0.8, metalness: 0.3 });
   private amberMat = new THREE.MeshStandardMaterial({ color: 0xeab308, emissive: 0x4a3100, roughness: 0.5, metalness: 0.2 });
-  private ringMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.34, depthWrite: false, side: THREE.DoubleSide });
+  private ringMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.4, depthWrite: false, side: THREE.DoubleSide });
+  private lampMat = new THREE.MeshBasicMaterial({ color: 0xfcd34d });
 
   constructor(scene: THREE.Scene) {
     this.ringGeo.rotateX(-Math.PI / 2);
@@ -73,9 +77,21 @@ export class AmmoSupplyManager {
     lid.position.y = 0.51;
     const stripe = new THREE.Mesh(this.stripeGeo, this.amberMat);
     stripe.position.y = 0.3;
+    // Two stacked side ammo cans so the station silhouette is clear from distance
+    const canA = new THREE.Mesh(this.sideCanGeo, this.lidMat);
+    canA.position.set(0.66, 0.15, 0.05);
+    canA.castShadow = true;
+    const canB = new THREE.Mesh(this.sideCanGeo, this.oliveMat);
+    canB.position.set(0.64, 0.44, 0.08);
+    canB.rotation.y = 0.16;
+    // Marker post with bright amber lamp so the station is never visually lost among props
+    const post = new THREE.Mesh(this.postGeo, this.lidMat);
+    post.position.set(-0.62, 0.82, 0);
+    const lamp = new THREE.Mesh(this.lampGeo, this.lampMat);
+    lamp.position.set(-0.62, 1.68, 0);
     const ring = new THREE.Mesh(this.ringGeo, this.ringMat);
     ring.position.y = 0.07;
-    mesh.add(box, lid, stripe, ring);
+    mesh.add(box, lid, stripe, canA, canB, post, lamp, ring);
     mesh.position.set(x, groundY, z);
     this.group.add(mesh);
 
@@ -193,7 +209,7 @@ export class AmmoSupplyManager {
   dispose(): void {
     this.clear();
     this.group.removeFromParent();
-    for (const g of [this.stationBoxGeo, this.stationLidGeo, this.stripeGeo, this.ringGeo, this.packBoxGeo, this.packStripeGeo]) g.dispose();
-    for (const m of [this.oliveMat, this.lidMat, this.amberMat, this.ringMat]) m.dispose();
+    for (const g of [this.stationBoxGeo, this.stationLidGeo, this.stripeGeo, this.ringGeo, this.packBoxGeo, this.packStripeGeo, this.sideCanGeo, this.postGeo, this.lampGeo]) g.dispose();
+    for (const m of [this.oliveMat, this.lidMat, this.amberMat, this.ringMat, this.lampMat]) m.dispose();
   }
 }

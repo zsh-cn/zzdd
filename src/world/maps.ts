@@ -171,9 +171,10 @@ export function createFlagVisual(point: PointDef, groundY: number, parent: THREE
   return { pointRef: point, group, cloth, sprite, ring, lastOwnerKey: '', flagMat };
 }
 
-export function updateFlagVisual(fv: PointFlagVisual, owner: number, contested: boolean, progress01: number, time: number): void {
-  const colorHex = owner === 0 ? '#38bdf8' : owner === 1 ? '#ff6b3d' : '#b5bcc4';
-  const key = `${owner}_${contested}`;
+export function updateFlagVisual(fv: PointFlagVisual, owner: number, contested: boolean, progress01: number, time: number, viewerTeam = 0): void {
+  // Use player-relative friendly/enemy identification colors (matches minimap), not faction colors.
+  const colorHex = owner < 0 ? '#b5bcc4' : owner === viewerTeam ? '#38bdf8' : '#ff6b3d';
+  const key = `${owner}_${contested}_${viewerTeam}`;
   if (fv.lastOwnerKey !== key) {
     fv.lastOwnerKey = key;
     fv.flagMat.color.set(colorHex);
@@ -438,13 +439,42 @@ class MapBuilder {
     const wallT = 0.38;
     const ruin = opts.ruined ?? true;
 
-    // Interior floor / roof slabs
+    // Stair layout (used both for carving the 2nd-floor stairwell opening and building the steps).
+    // All multi-story buildings support climbing to the 2nd floor by default.
+    const stairsEnabled = (opts.stairs ?? true) && floors >= 2;
+    const stepCount = 11;
+    const stepRun = 0.5;
+    const stepDepth = 0.56;
+    const stepH = fh / stepCount; // ~0.309m per step, well within 0.55m step-up limit
+    const stairX = cx + w * 0.28;
+    const stairW = 2.2;
+    const zFirst = cz - ((stepCount - 1) * stepRun) / 2;
+    const zTop = zFirst + (stepCount - 1) * stepRun;
+    // Stairwell cutout rectangle in the 2nd-floor slab (open above steps + small step-off margin)
+    const holeX0 = stairX - stairW * 0.5 - 0.2, holeX1 = stairX + stairW * 0.5 + 0.2;
+    const holeZ0 = zFirst - stepDepth * 0.5 - 0.2, holeZ1 = zTop + stepDepth * 0.5 + 0.25;
+
+    // Interior floor / roof slabs. Inset by 0.25m per side so outer slab faces sit inside the wall thickness
+    // (never coplanar with exterior wall faces -> eliminates z-fighting flicker bands on buildings).
+    const slabW = w - 0.5, slabD = d - 0.5;
     for (let f = 1; f <= floors; f++) {
       const y = gy + f * fh - 0.32;
       const isRoof = f === floors;
-      this.addBox(isRoof && this.seed === 303 ? 'snowRoof' : 'concreteDark', cx, y, cz, w, 0.32, d, {
-        material: 'concrete',
-      });
+      const slabKey = isRoof && this.seed === 303 ? 'snowRoof' : 'concreteDark';
+      if (f === 1 && stairsEnabled) {
+        const sx0 = cx - slabW / 2, sx1 = cx + slabW / 2;
+        const sz0 = cz - slabD / 2, sz1 = cz + slabD / 2;
+        const hx0 = Math.max(sx0, holeX0), hx1 = Math.min(sx1, holeX1);
+        const hz0 = Math.max(sz0, holeZ0), hz1 = Math.min(sz1, holeZ1);
+        // West & east strips full depth
+        if (hx0 > sx0 + 0.05) this.addBox(slabKey, (sx0 + hx0) / 2, y, cz, hx0 - sx0, 0.32, slabD, { material: 'concrete' });
+        if (sx1 > hx1 + 0.05) this.addBox(slabKey, (hx1 + sx1) / 2, y, cz, sx1 - hx1, 0.32, slabD, { material: 'concrete' });
+        // Middle strips north/south of the stairwell opening
+        if (hz0 > sz0 + 0.05) this.addBox(slabKey, (hx0 + hx1) / 2, y, (sz0 + hz0) / 2, hx1 - hx0, 0.32, hz0 - sz0, { material: 'concrete' });
+        if (sz1 > hz1 + 0.05) this.addBox(slabKey, (hx0 + hx1) / 2, y, (hz1 + sz1) / 2, hx1 - hx0, 0.32, sz1 - hz1, { material: 'concrete' });
+      } else {
+        this.addBox(slabKey, cx, y, cz, slabW, 0.32, slabD, { material: 'concrete' });
+      }
     }
     // Ground foundation slab (visual only, no move block so player walks on ground smoothly)
     this.addBox('concreteDark', cx, gy - 0.35, cz, w + 0.3, 0.4, d + 0.3, { collide: false });
@@ -479,9 +509,9 @@ class MapBuilder {
         addSeg(0, door1C - doorHalf, 0, fh);
         addSeg(door1C + doorHalf, door2C - doorHalf, 0, fh);
         addSeg(door2C + doorHalf, len, 0, fh);
-        // Lintels above doors
-        addSeg(door1C - doorHalf, door1C + doorHalf, 2.65, fh);
-        addSeg(door2C - doorHalf, door2C + doorHalf, 2.65, fh);
+        // Lintels above doors (top sits below slab bottom to avoid overlapping coplanar volumes)
+        addSeg(door1C - doorHalf, door1C + doorHalf, 2.65, fh - 0.33);
+        addSeg(door2C - doorHalf, door2C + doorHalf, 2.65, fh - 0.33);
       } else {
         // 2 or 3 windows with sills (sill height 1.05m -> crouch cover, stand shoot over)
         const winCount = len > 13 ? 3 : 2;
@@ -492,40 +522,40 @@ class MapBuilder {
           addSeg(span * i, wc - ww / 2, 0, fh);
           if (i === winCount - 1) addSeg(wc + ww / 2, len, 0, fh);
           addSeg(wc - ww / 2, wc + ww / 2, 0, 1.05);
-          addSeg(wc - ww / 2, wc + ww / 2, 2.3, fh);
+          addSeg(wc - ww / 2, wc + ww / 2, 2.3, fh - 0.33);
         }
       }
     };
 
     for (let f = 0; f < floors; f++) {
       buildWall('N', f); buildWall('S', f); buildWall('E', f); buildWall('W', f);
-      // Interior pillars
+      // Interior pillars (kept clear of staircase footprint so they never block climbing)
       if (w >= 12 && d >= 12) {
         for (const px of [-w * 0.24, w * 0.24]) {
           for (const pz of [-d * 0.24, d * 0.24]) {
-            this.addBox('concreteDark', cx + px, gy + f * fh, cz + pz, 0.55, fh - 0.32, 0.55, {});
+            const pillarX = cx + px;
+            if (stairsEnabled && Math.abs(pillarX - stairX) < 2.1) continue;
+            this.addBox('concreteDark', pillarX, gy + f * fh, cz + pz, 0.55, fh - 0.32, 0.55, {});
           }
         }
       }
     }
 
-    // Interior staircase for player access to 2nd floor (step height ~0.4m < stepHeight 0.55m)
-    if (opts.stairs && floors >= 2) {
-      const steps = 9;
-      const stepH = (fh - 0.32) / steps;
-      const run = 0.52;
-      const sx = cx + w * 0.31;
-      const startZ = cz - (steps * run) / 2;
-      for (let s = 0; s < steps; s++) {
-        this.addBox('concreteDark', sx, gy, startZ + s * run, 2.2, stepH * (s + 1), run, { material: 'concrete' });
+    // Interior staircase for access to the 2nd floor: climbs from gy to gy+fh (exact 2nd-floor slab top),
+    // exiting straight onto the solid slab landing beyond holeZ1.
+    if (stairsEnabled) {
+      for (let s = 0; s < stepCount; s++) {
+        const top = gy + stepH * (s + 1);
+        this.addBox('concreteDark', stairX, gy, zFirst + s * stepRun, stairW, top - gy, stepDepth, { material: 'concrete' });
       }
     }
 
-    // Interior cover crates / rubble
+    // Interior cover crates / rubble (never spawned on or in front of the staircase)
     const rubbleCount = rng.int(2, 4);
     for (let i = 0; i < rubbleCount; i++) {
       const rx = cx + rng.range(-w * 0.32, w * 0.32);
       const rz = cz + rng.range(-d * 0.32, d * 0.32);
+      if (stairsEnabled && Math.abs(rx - stairX) < stairW * 0.5 + 1.3 && rz > holeZ0 - 2.2 && rz < holeZ1 + 3.5) continue;
       this.addBox('rubble', rx, gy, rz, rng.range(1.2, 2.4), rng.range(0.6, 1.15), rng.range(1.0, 2.0), {
         material: 'rock', rotY: rng.range(0, Math.PI),
       });

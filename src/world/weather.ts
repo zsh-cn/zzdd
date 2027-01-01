@@ -18,8 +18,8 @@ export interface WeatherConfig {
 export const WEATHER_CONFIGS: Record<string, WeatherConfig> = {
   city: {
     fogColor: 0x8d969c, skyTop: 0x6d8399, skyBottom: 0xc2c9cf,
-    sunColor: 0xe6e4dc, sunIntensity: 2.1, sunPosition: [120, 170, 80],
-    hemiSky: 0xc4d0dc, hemiGround: 0x5a5953, hemiIntensity: 1.25,
+    sunColor: 0xe6e4dc, sunIntensity: 1.85, sunPosition: [120, 170, 80],
+    hemiSky: 0xc4d0dc, hemiGround: 0x5a5953, hemiIntensity: 1.05,
     fogDensity: 0.0038, particle: 'none',
   },
   desert: {

@@ -104,6 +104,9 @@ export class SoldierMesh {
     this.body.add(this.leftArm, this.rightArm);
     part(this.leftArm, 0.16, 0.62, 0.17, 0, -0.28, 0, this.mats.uniform);
     part(this.rightArm, 0.16, 0.62, 0.17, 0, -0.28, 0, this.mats.uniform);
+    // Hands at sleeve ends so the weapon reads as held, not floating
+    part(this.leftArm, 0.12, 0.11, 0.13, 0, -0.61, 0, this.mats.skin);
+    part(this.rightArm, 0.12, 0.11, 0.13, 0, -0.61, 0, this.mats.skin);
     // Team armbands for recognition
     part(this.leftArm, 0.17, 0.08, 0.18, 0, -0.12, 0, this.mats.armband);
     part(this.rightArm, 0.17, 0.08, 0.18, 0, -0.12, 0, this.mats.armband);
@@ -183,16 +186,20 @@ export class SoldierMesh {
 
   updateAnim(dt: number, speed2D: number, stance: 'stand' | 'crouch' | 'prone', pitch: number, alive: boolean, deathElapsed: number, time: number, isSprinting: boolean): void {
     if (!alive) {
-      // Fall over & sink slightly over time
+      // Fall forward onto the ground (-Z), lying flat on top of terrain instead of sinking through it.
       const fall = Math.min(1, deathElapsed * 3.2);
-      this.body.rotation.x = -fall * (Math.PI * 0.48);
-      this.body.position.y = -fall * 0.25;
-      if (deathElapsed > 4) {
-        this.root.position.y -= dt * 0.5;
-      }
+      this.body.rotation.x = -fall * (Math.PI * 0.47);
+      this.body.rotation.z = 0;
+      this.body.position.y = fall * 0.2;
+      this.leftArm.rotation.set(0.25 * fall, 0, 0.5 * fall);
+      this.rightArm.rotation.set(0.4 * fall, 0, -0.45 * fall);
+      this.leftLeg.rotation.x = 0;
+      this.rightLeg.rotation.x = 0;
+      this.headGroup.rotation.x = 0;
       this.nameplate.visible = false;
       this.scanMarker.visible = false;
       this.muzzleFlash.visible = false;
+      this.flashTimer = 0;
       return;
     }
 
@@ -201,44 +208,48 @@ export class SoldierMesh {
       if (this.flashTimer <= 0) this.muzzleFlash.visible = false;
     }
 
-    // Stance height offsets
+    // Stance height offsets. Local forward is -Z, so leaning forward onto stomach requires negative X rotation.
     const crouch = stance === 'crouch' ? 1 : 0;
     const prone = stance === 'prone' ? 1 : 0;
-    this.body.position.y = -crouch * 0.42 - prone * 0.68;
-    this.body.rotation.x = prone * (Math.PI * 0.42);
+    this.body.position.y = -crouch * 0.4 + prone * 0.14;
+    this.body.rotation.x = prone ? -Math.PI * 0.45 : crouch * 0.12;
     this.body.rotation.z = 0;
 
     // Walk cycle
     const speedFactor = Math.min(1.4, speed2D / 5);
     this.walkPhase += dt * speed2D * 2.1;
-    const swing = Math.sin(this.walkPhase) * 0.65 * Math.min(1, speedFactor);
+    const swing = Math.sin(this.walkPhase) * 0.65 * Math.min(1, speedFactor) * (prone ? 0.25 : 1);
     this.leftLeg.rotation.x = swing;
     this.rightLeg.rotation.x = -swing;
 
-    // Aiming arm pose (arms raised holding gun forward, pitch follow)
-    const aimAngle = -pitch;
-    this.rightArm.rotation.x = -1.18 + aimAngle * 0.7;
-    this.rightArm.rotation.z = 0.22;
-    this.leftArm.rotation.x = -1.28 + aimAngle * 0.7;
-    this.leftArm.rotation.z = -0.55;
-    this.headGroup.rotation.x = -pitch * 0.6;
+    // Aiming arm pose: R_x(+angle) swings hanging arms (-Y) forward toward -Z.
+    // rotation.z positive brings left arm inward (+X); negative brings right arm inward (-X).
+    this.rightArm.rotation.x = 1.2 + pitch * 0.65;
+    this.rightArm.rotation.z = -0.26;
+    this.leftArm.rotation.x = 1.3 + pitch * 0.65;
+    this.leftArm.rotation.z = 0.46;
+    this.headGroup.rotation.x = pitch * 0.55;
 
     if (prone) {
-      this.leftLeg.rotation.x = 0.1;
-      this.rightLeg.rotation.x = -0.1;
-      this.rightArm.rotation.x = -1.4;
-      this.leftArm.rotation.x = -1.4;
+      this.leftLeg.rotation.x = 0.05;
+      this.rightLeg.rotation.x = -0.05;
+      // Compensate for body lying flat so arms & gun still point horizontally forward along -Z.
+      this.rightArm.rotation.x = 3.0 + pitch * 0.4;
+      this.leftArm.rotation.x = 3.06 + pitch * 0.4;
+      this.rightArm.rotation.z = -0.22;
+      this.leftArm.rotation.z = 0.34;
     }
 
-    // Gun mount pitch & sprint tilt
-    this.gunMount.position.y = (prone ? 1.55 : crouch ? 0.92 : 1.25);
-    this.gunMount.rotation.set(pitch, 0, 0);
+    // Gun mount pitch & sprint tilt (compensate body pitch so muzzle follows world aim pitch)
+    this.gunMount.position.y = prone ? 1.32 : crouch ? 0.96 : 1.24;
+    this.gunMount.rotation.set(pitch - this.body.rotation.x, 0, 0);
     if (isSprinting) {
-      this.gunMount.rotation.x += 0.35;
-      this.gunMount.rotation.y = 0.45;
-      this.gunMount.position.z = -0.26;
+      this.gunMount.rotation.x += 0.32;
+      this.gunMount.rotation.y = 0.42;
+      this.gunMount.position.z = -0.24;
     } else {
-      this.gunMount.position.z = -0.32;
+      this.gunMount.rotation.y = 0;
+      this.gunMount.position.z = prone ? -0.2 : -0.32;
     }
 
     // Scan marker bob

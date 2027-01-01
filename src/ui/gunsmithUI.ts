@@ -25,6 +25,7 @@ import { CLASSES, CLASS_LIST } from '../config/balance';
 import type { ClassId } from '../core/settings';
 import type { WeaponCategory } from '../config/balance';
 import { audio } from '../audio/audioEngine';
+import { clamp } from '../core/math';
 
 export type GunsmithReturnTo = 'menu' | 'deploy' | 'range';
 
@@ -40,6 +41,8 @@ export class GunsmithUI {
   private catFilter: WeaponCategory | 'ALL' = 'ALL';
   private build: WeaponBuild = createDefaultBuild('M4A1');
   private hoverBuild: WeaponBuild | null = null;
+  private codeBarOpen = false;
+  private presetBarOpen = false;
 
   // 3D preview scene
   private pScene = new THREE.Scene();
@@ -49,7 +52,10 @@ export class GunsmithUI {
   private gunKey = '';
   private rotY = 1.28;
   private rotX = 0.12;
-  private camDist = 1.32;
+  private camDist = 1.7;
+  private fitSpan = 0.9;
+  private fitHeight = 0.3;
+  private lastViewAspect = 0;
   private autoRotate = true;
   private dragging = false;
   private dragMoved = 0;
@@ -72,17 +78,17 @@ export class GunsmithUI {
   }
 
   private buildPreviewScene(): void {
-    this.pScene.background = new THREE.Color(0x141e2a);
-    const hemi = new THREE.HemisphereLight(0xd8e8ff, 0x3a3f48, 1.5);
+    this.pScene.background = new THREE.Color(0x111c29);
+    const hemi = new THREE.HemisphereLight(0xd8e8ff, 0x475261, 2.55);
     this.pScene.add(hemi);
-    const key = new THREE.DirectionalLight(0xfff3df, 2.4);
+    const key = new THREE.DirectionalLight(0xfff3df, 2.7);
     key.position.set(2, 3.5, 3);
     this.pScene.add(key);
-    const rim = new THREE.DirectionalLight(0x60a5fa, 2.2);
+    const rim = new THREE.DirectionalLight(0x5bbcff, 2.3);
     rim.position.set(-3, 1.8, -2.5);
     this.pScene.add(rim);
-    const fill = new THREE.DirectionalLight(0xffffff, 0.7);
-    fill.position.set(0, -2, 3);
+    const fill = new THREE.DirectionalLight(0xdceeff, 1.75);
+    fill.position.set(0, 0.8, 4);
     this.pScene.add(fill);
 
     // Studio floor & turntable disc
@@ -94,7 +100,7 @@ export class GunsmithUI {
 
     const ringGeo = new THREE.RingGeometry(0.86, 0.88, 64);
     ringGeo.rotateX(-Math.PI / 2);
-    const ring = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.55 }));
+    const ring = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0x5bbcff, transparent: true, opacity: 0.55 }));
     ring.position.set(0, -0.198, -0.18);
     this.pScene.add(ring);
 
@@ -109,6 +115,8 @@ export class GunsmithUI {
     this.build = this.cloneBuild(this.loadouts[this.editingClass][this.editingSlotType]);
     this.build = sanitizeBuild(this.build, this.editingClass);
     this.hoverBuild = null;
+    this.codeBarOpen = false;
+    this.presetBarOpen = false;
     this.isOpen = true;
     this.root.classList.remove('hidden');
     this.renderDOM();
@@ -167,8 +175,8 @@ export class GunsmithUI {
     if (!this.isOpen) return;
     if (this.autoRotate && !this.dragging) this.rotY += dt * 0.38;
     this.turntable.rotation.set(this.rotX, this.rotY, 0, 'YXZ');
-    this.pCamera.position.set(0, 0.06, this.camDist);
-    this.pCamera.lookAt(0, -0.03, -0.12);
+    this.pCamera.position.set(0, 0.1, this.camDist);
+    this.pCamera.lookAt(0, -0.03, 0);
   }
 
   renderToRenderer(renderer: THREE.WebGLRenderer): void {
@@ -183,7 +191,7 @@ export class GunsmithUI {
     renderer.setRenderTarget(curTarget);
     renderer.setScissorTest(false);
     renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
-    renderer.setClearColor(0x0d141d, 1);
+    renderer.setClearColor(0x111c29, 1);
     renderer.clear(true, true, true);
 
     const glX = rect.left;
@@ -196,16 +204,32 @@ export class GunsmithUI {
     this.pCamera.updateProjectionMatrix();
 
     const key = JSON.stringify(this.build) + '_' + this.editingClass;
+    let modelRebuilt = false;
     if (key !== this.gunKey) {
+      modelRebuilt = true;
       this.gunKey = key;
       if (this.gunModel) {
         this.turntable.remove(this.gunModel);
         disposeGunModel(this.gunModel);
       }
       this.gunModel = buildGunModel(this.build, false, this.editingClass);
-      // Center weapon around origin visually
-      this.gunModel.position.set(0, 0, 0.12);
+      // Center the actual geometry bounding box on the turntable pivot so long barrels/stocks do not swing off-screen.
+      const bounds = new THREE.Box3().setFromObject(this.gunModel);
+      const size = bounds.getSize(new THREE.Vector3());
+      const center = bounds.getCenter(new THREE.Vector3());
+      this.fitSpan = Math.max(size.x, size.z, 0.4);
+      this.fitHeight = Math.max(size.y, 0.2);
+      this.gunModel.position.sub(center);
+      this.gunModel.position.y += 0.05;
       this.turntable.add(this.gunModel);
+    }
+
+    if (modelRebuilt || Math.abs(this.pCamera.aspect - this.lastViewAspect) > 0.04) {
+      this.lastViewAspect = this.pCamera.aspect;
+      const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.pCamera.fov * 0.5));
+      const distW = (this.fitSpan * 0.5) / (tanHalfFov * this.pCamera.aspect) * 1.48;
+      const distH = (this.fitHeight * 0.5) / tanHalfFov * 2.5;
+      this.camDist = clamp(Math.max(1.5, distW, distH), 1.5, 4.2);
     }
 
     renderer.render(this.pScene, this.pCamera);
@@ -268,7 +292,7 @@ export class GunsmithUI {
       const diff = newV - baseV;
       const minV = Math.min(baseV, newV), maxV = Math.max(baseV, newV);
       const segLeft = minV, segW = Math.max(0.5, maxV - minV);
-      const segColor = diff > 0 ? '#4ade80' : diff < 0 ? '#f87171' : 'transparent';
+      const segColor = diff > 0 ? '#63d7a3' : diff < 0 ? '#ff6b57' : 'transparent';
       const valColor = diff > 0 ? 'up' : diff < 0 ? 'down' : '';
       return `
         <div class="stat-bar-row">
@@ -281,7 +305,7 @@ export class GunsmithUI {
         </div>`;
     }).join('');
 
-    const ttkCells = cmpStats.ttkMs.map((t) => `<td>${t.ms}ms<br><span style="color:#94a3b8;font-size:10px">(${t.shots}枪)</span></td>`).join('');
+    const ttkCells = cmpStats.ttkMs.map((t) => `<td><b>${t.ms}ms</b><span>(${t.shots}枪)</span></td>`).join('');
     const ttkHead = cmpStats.ttkMs.map((t) => `<th>${t.dist}m</th>`).join('');
 
     const skinsHtml = SKINS.map((s) => {
@@ -292,8 +316,10 @@ export class GunsmithUI {
 
     const presets = getCustomPresets(this.build.weaponId);
     const presetsHtml = presets.map((p, i) => `
-      <button data-preset-idx="${i}" title="点击读取此方案"><span style="color:#fbbf24">${i + 1}.</span> ${escapeHtml(p.name)}</button>
-      <button data-del-preset="${i}" class="preset-del" title="删除此方案" aria-label="删除此方案">${icon('x', 12)}</button>
+      <div class="gs-preset-chip">
+        <button data-preset-idx="${i}" title="点击读取此方案"><b>0${i + 1}</b> ${escapeHtml(p.name)}</button>
+        <button data-del-preset="${i}" class="preset-del" title="删除此方案" aria-label="删除此方案">${icon('x', 12)}</button>
+      </div>
     `).join('');
 
     const code = encodeBuildCode(this.build);
@@ -302,47 +328,49 @@ export class GunsmithUI {
     this.root.innerHTML = `
       <div class="gs-header">
         <div class="gs-header-left">
-          <button id="gs-back">${icon('arrow-left', 14)}<span>${backLabel}</span></button>
-          <h2>军械库</h2>
+          <button id="gs-back" class="gs-back-btn">${icon('arrow-left', 14)}<span>${backLabel}</span></button>
+          <div class="gs-brand"><small>ARMORY // LOADOUT</small><h2>军械库</h2></div>
           <div class="gs-class-tabs">
-            ${CLASS_LIST.map((c) => `<button class="gs-cls-btn ${c.id === this.editingClass ? 'active' : ''}" data-cls="${c.id}">${icon(c.icon, 14)}<span>${c.name}</span></button>`).join('')}
+            ${CLASS_LIST.map((c) => `<button class="gs-cls-btn ${c.id === this.editingClass ? 'active' : ''}" data-cls="${c.id}" title="${c.description}">${icon(c.icon, 14)}<span>${c.name}</span></button>`).join('')}
           </div>
-          <div style="display:flex;gap:4px">
+          <div class="gs-slot-switch">
             <button class="gs-slt-btn ${this.editingSlotType === 'primary' ? 'active' : ''}" data-slt="primary">主武器</button>
             <button class="gs-slt-btn ${this.editingSlotType === 'secondary' ? 'active' : ''}" data-slt="secondary">副武器</button>
           </div>
         </div>
         <div class="gs-header-actions">
-          <button id="gs-toggle-code">改枪码 分享/导入</button>
-          <button id="gs-toggle-presets">自定义方案 (${presets.length}/${MAX_CUSTOM_PRESETS})</button>
-          <button id="gs-autorotate" class="${this.autoRotate ? 'active' : ''}">自动旋转</button>
+          <button id="gs-toggle-code" class="${this.codeBarOpen ? 'active' : ''}" aria-expanded="${this.codeBarOpen}">改枪码 分享/导入</button>
+          <button id="gs-toggle-presets" class="${this.presetBarOpen ? 'active' : ''}" aria-expanded="${this.presetBarOpen}">自定义方案 <b class="gs-count">${presets.length}/${MAX_CUSTOM_PRESETS}</b></button>
+          <button id="gs-autorotate" class="${this.autoRotate ? 'active' : ''}">${icon('radar', 13)}<span>自动旋转</span></button>
           <button id="gs-gorange" class="primary-btn">${icon('target', 14)}<span>前往靶场试枪</span></button>
         </div>
       </div>
 
-      <div id="gs-code-bar" class="preset-pop hidden">
-        <span style="font-size:12px;color:#fbbf24">分享码：</span>
-        <input type="text" id="gs-code-out" readonly value="${code}" style="width:205px;font-family:Consolas,monospace" />
-        <button id="gs-copy-code">复制</button>
-        <span style="margin-left:12px;font-size:12px;color:#38bdf8">导入：</span>
-        <input type="text" id="gs-code-in" placeholder="粘贴 WZ-... 改枪码" style="width:210px;font-family:Consolas,monospace" />
+      <div id="gs-code-bar" class="preset-pop code-bar ${this.codeBarOpen ? '' : 'hidden'}">
+        <span class="pop-kicker">BUILD CODE // 改枪码</span>
+        <input type="text" id="gs-code-out" readonly value="${code}" aria-label="当前改枪码" />
+        <button id="gs-copy-code">复制代码</button>
+        <span class="pop-sep"></span>
+        <input type="text" id="gs-code-in" placeholder="粘贴 WZ-... 改枪码" aria-label="输入改枪码" />
         <button id="gs-import-code" class="accent-btn">导入改装</button>
       </div>
 
-      <div id="gs-preset-bar" class="preset-pop hidden">
-        <span style="font-size:12px;color:#fbbf24">${this.build.weaponId} 方案库：</span>
+      <div id="gs-preset-bar" class="preset-pop preset-bar ${this.presetBarOpen ? '' : 'hidden'}">
+        <span class="pop-kicker">${this.build.weaponId} // 方案库</span>
         <input type="text" id="gs-preset-name" placeholder="方案名（如：满配中距流）" />
         <button id="gs-save-preset" class="primary-btn">保存新方案</button>
-        <div style="width:8px"></div>
-        ${presetsHtml || '<span style="font-size:11.5px;color:#94a3b8">暂无自定义方案（最多可存 5 套，自动本地保存）</span>'}
+        <div class="preset-list-wrap">
+          ${presetsHtml || '<span class="preset-empty">暂无自定义方案 · 最多可保存 5 套并自动本地存储</span>'}
+        </div>
       </div>
 
       <div class="gs-main">
         <div class="gs-left">
+          <div class="gs-panel-kicker"><span>WEAPON ARCHIVE</span><b>${WEAPONS.length} / 全解锁</b></div>
           <div class="gs-cat-filter">
             ${(Object.keys(CATEGORY_LABELS) as (WeaponCategory | 'ALL')[]).map((cat) => `<button class="gs-cat-btn ${this.catFilter === cat ? 'active' : ''}" data-cat="${cat}">${cat === 'ALL' ? '全部' : cat}</button>`).join('')}
           </div>
-          <div style="font-size:11px;color:#94a3b8;margin-bottom:6px">枪械库 ${WEAPONS.length} 把（全解锁 · ${CATEGORY_LABELS[this.catFilter]}）</div>
+          <div class="gs-list-meta">当前显示：${CATEGORY_LABELS[this.catFilter]}</div>
           <div class="gs-weapon-list">${wListHtml}</div>
         </div>
 
@@ -350,20 +378,23 @@ export class GunsmithUI {
           <div class="gs-slots-bar">${slotsHtml}</div>
           <div id="gs-viewport">
             <div class="gs-viewport-overlay">
-              <h3>${def.name} <span style="font-size:13px;color:#fbbf24;font-weight:400">${cls.name} · ${this.editingSlotType === 'primary' ? '主武器' : '副武器'}</span></h3>
+              <div class="gs-view-code">WEAPON MODEL // ${def.category}</div>
+              <h3>${def.name}</h3>
+              <div class="gs-view-class">${cls.name} · ${this.editingSlotType === 'primary' ? '主武器' : '副武器'}</div>
               <p>${def.caliber} ｜ ${def.tag} ｜ 涂装：${activeSkinName}</p>
-              <p style="font-size:11px;max-width:340px;color:#94a3b8">${def.desc}</p>
+              <p class="gs-view-desc">${def.desc}</p>
             </div>
-            <div class="gs-viewport-hint">拖拽旋转 360° · 滚轮缩放 · 点击枪身部位直接选中对应改装槽位</div>
+            <div class="gs-viewport-badge"><span class="dot"></span>3D 实时装配预览</div>
+            <div class="gs-viewport-hint">拖拽旋转 · 滚轮缩放 · 点击枪身配件直接切换改装槽位</div>
           </div>
           <div class="gs-skins-bar">
-            <span style="font-size:11.5px;color:#94a3b8">涂装换肤：</span>
-            ${skinsHtml}
-            <span style="font-size:11px;color:#fbbf24;margin-left:4px">${activeSkinName}</span>
+            <span class="bar-label">涂装</span>
+            <div class="skin-swatches">${skinsHtml}</div>
+            <span class="gs-active-skin">${activeSkinName}</span>
           </div>
           <div class="gs-templates">
-            <span style="font-size:11px;color:#94a3b8;margin-right:4px">流派模板：</span>
-            ${templatesHtml}
+            <span class="bar-label">流派模板</span>
+            <div class="template-list">${templatesHtml}</div>
           </div>
         </div>
 
@@ -371,14 +402,14 @@ export class GunsmithUI {
           <div class="gs-right-top">
             <div class="gs-attach-head">
               <h4>${icon(SLOT_ICONS[this.selectedSlot], 15)}<span>${SLOT_LABELS[this.selectedSlot]}</span></h4>
-              <span style="font-size:11px;color:#94a3b8">${attOptions.length} 件可选 · 悬停预览数值变化</span>
+              <span class="gs-attach-meta">${attOptions.length} 件可选 · 悬停预览对比</span>
             </div>
             <div class="gs-att-cards" id="gs-att-list">${attCardsHtml}</div>
           </div>
           <div class="gs-stats-panel">
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
-              <b style="color:#fbbf24">7 维属性对比</b>
-              <span id="stat-cmp-hint" class="cmp-hint ${isHovering ? 'active' : ''}">${isHovering ? '预览悬停配件 vs 当前配装' : '当前配装属性'}</span>
+            <div class="gs-stats-head">
+              <b>7 维性能矩阵</b>
+              <span id="stat-cmp-hint" class="cmp-hint ${isHovering ? 'active' : ''}">${isHovering ? '悬停预览 vs 当前配装' : '当前配装基准'}</span>
             </div>
             ${barsHtml}
             <div class="hardcore-grid">
@@ -389,9 +420,9 @@ export class GunsmithUI {
               <div class="hc-item"><span>近/远伤害</span><b id="hc-dmg">${cmpStats.damageNear} / ${cmpStats.damageFar}</b></div>
               <div class="hc-item"><span>爆头倍率</span><b id="hc-hs">×${cmpStats.headshotMult}</b></div>
               <div class="hc-item"><span>有效射程</span><b id="hc-range">${cmpStats.rangeNear}~${cmpStats.rangeFar}m</b></div>
-              <div class="hc-item"><span>枪声暴露半径</span><b id="hc-noise" style="color:${cmpStats.suppressed ? '#4ade80' : '#e2e8f0'}">${cmpStats.noiseRadius}m</b></div>
+              <div class="hc-item"><span>枪声暴露</span><b id="hc-noise" class="${cmpStats.suppressed ? 'suppressed' : ''}">${cmpStats.noiseRadius}m</b></div>
             </div>
-            <div style="font-size:11px;color:#94a3b8;margin-top:8px">理论 TTK 击杀耗时（对 100 血目标）：</div>
+            <div class="gs-ttk-label">理论 TTK <span>对 100 HP 目标 · 毫秒 / 命中弹数</span></div>
             <table class="ttk-table">
               <thead><tr>${ttkHead}</tr></thead>
               <tbody><tr id="ttk-row">${ttkCells}</tr></tbody>
@@ -432,7 +463,7 @@ export class GunsmithUI {
     });
     vp.addEventListener('wheel', (e) => {
       e.preventDefault();
-      this.camDist = Math.max(0.42, Math.min(2.1, this.camDist + e.deltaY * 0.0008));
+      this.camDist = Math.max(0.65, Math.min(2.6, this.camDist + e.deltaY * 0.0008));
     }, { passive: false });
   }
 
@@ -448,6 +479,17 @@ export class GunsmithUI {
     if (n1) n1.scrollTop = s1;
     if (n2) n2.scrollTop = s2;
     if (n3) n3.scrollTop = s3;
+  }
+
+  private syncPopBars(): void {
+    const sync = (barId: string, btnId: string, open: boolean) => {
+      this.root.querySelector(barId)?.classList.toggle('hidden', !open);
+      const btn = this.root.querySelector(btnId);
+      btn?.classList.toggle('active', open);
+      btn?.setAttribute('aria-expanded', `${open}`);
+    };
+    sync('#gs-code-bar', '#gs-toggle-code', this.codeBarOpen);
+    sync('#gs-preset-bar', '#gs-toggle-presets', this.presetBarOpen);
   }
 
   private bindDOMEvents(): void {
@@ -470,12 +512,14 @@ export class GunsmithUI {
       q('#gs-autorotate')!.classList.toggle('active', this.autoRotate);
     });
     q('#gs-toggle-code')?.addEventListener('click', () => {
-      q('#gs-code-bar')?.classList.toggle('hidden');
-      q('#gs-preset-bar')?.classList.add('hidden');
+      this.codeBarOpen = !this.codeBarOpen;
+      if (this.codeBarOpen) this.presetBarOpen = false;
+      this.syncPopBars();
     });
     q('#gs-toggle-presets')?.addEventListener('click', () => {
-      q('#gs-preset-bar')?.classList.toggle('hidden');
-      q('#gs-code-bar')?.classList.add('hidden');
+      this.presetBarOpen = !this.presetBarOpen;
+      if (this.presetBarOpen) this.codeBarOpen = false;
+      this.syncPopBars();
     });
 
     this.root.querySelectorAll('.gs-cls-btn').forEach((btn) => {
@@ -604,8 +648,9 @@ export class GunsmithUI {
       res.build = sanitizeBuild(res.build, this.editingClass);
       this.build = res.build;
       this.persistBuild();
+      this.codeBarOpen = true;
+      this.presetBarOpen = false;
       this.renderDOM();
-      q('#gs-code-bar')?.classList.remove('hidden');
       this.onToast?.(`改枪码导入成功！已复刻 ${getWeaponDef(nextWeapon).name} 改装`, 'good');
     });
 
@@ -615,8 +660,9 @@ export class GunsmithUI {
       const res = saveCustomPreset(this.build.weaponId, nameInp.value, this.build);
       this.onToast?.(res.msg, res.ok ? 'good' : 'warn');
       if (res.ok) {
+        this.presetBarOpen = true;
+        this.codeBarOpen = false;
         this.renderDOM();
-        q('#gs-preset-bar')?.classList.remove('hidden');
       }
     });
     this.root.querySelectorAll('[data-preset-idx]').forEach((btn) => {
@@ -632,8 +678,9 @@ export class GunsmithUI {
             }
             this.build = nextBuild;
             this.persistBuild();
+            this.presetBarOpen = true;
+            this.codeBarOpen = false;
             this.renderDOM();
-            q('#gs-preset-bar')?.classList.remove('hidden');
             this.onToast?.(`已读取方案「${list[idx].name}」`, 'good');
           } catch {
             this.onToast?.('方案数据已损坏或枪械不存在，无法读取', 'warn');
@@ -645,8 +692,9 @@ export class GunsmithUI {
       btn.addEventListener('click', () => {
         const idx = Number((btn as HTMLElement).dataset.delPreset);
         deleteCustomPreset(this.build.weaponId, idx);
+        this.presetBarOpen = true;
+        this.codeBarOpen = false;
         this.renderDOM();
-        q('#gs-preset-bar')?.classList.remove('hidden');
       });
     });
   }
@@ -663,7 +711,7 @@ export class GunsmithUI {
       if (seg) {
         seg.style.left = `${Math.min(baseV, newV)}%`;
         seg.style.width = `${diff === 0 ? 0 : Math.max(0.5, Math.abs(newV - baseV))}%`;
-        seg.style.background = diff > 0 ? '#4ade80' : diff < 0 ? '#f87171' : 'transparent';
+        seg.style.background = diff > 0 ? '#63d7a3' : diff < 0 ? '#ff6b57' : 'transparent';
       }
       const valEl = this.root.querySelector(`[data-barval="${key}"]`) as HTMLElement | null;
       if (valEl) {
@@ -681,7 +729,7 @@ export class GunsmithUI {
     setText('#hc-range', `${cmpStats.rangeNear}~${cmpStats.rangeFar}m`);
     setText('#hc-noise', `${cmpStats.noiseRadius}m`);
     const noise = this.root.querySelector('#hc-noise') as HTMLElement | null;
-    if (noise) noise.style.color = cmpStats.suppressed ? '#4ade80' : '#e2e8f0';
+    if (noise) noise.classList.toggle('suppressed', cmpStats.suppressed);
     const hint = this.root.querySelector('#stat-cmp-hint') as HTMLElement | null;
     if (hint) {
       hint.textContent = this.hoverBuild ? '预览悬停配件 vs 当前配装' : '当前配装属性';
@@ -689,7 +737,7 @@ export class GunsmithUI {
     }
     const ttkRow = this.root.querySelector('#ttk-row') as HTMLElement | null;
     if (ttkRow) {
-      ttkRow.innerHTML = cmpStats.ttkMs.map((t) => `<td>${t.ms}ms<br><span style="color:#94a3b8;font-size:10px">(${t.shots}枪)</span></td>`).join('');
+      ttkRow.innerHTML = cmpStats.ttkMs.map((t) => `<td><b>${t.ms}ms</b><span>(${t.shots}枪)</span></td>`).join('');
     }
   }
 

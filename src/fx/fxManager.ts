@@ -110,12 +110,12 @@ export class FXManager {
     this.scene = scene;
     this.scene.add(this.group);
 
-    // Soft smoke/fire billboards (alphaTest avoids sorting artifacts, 1 draw call)
+    // Soft smoke/fire billboards (soft alpha blend, no hard white cutout discs)
     const smokeMat = new THREE.MeshBasicMaterial({
       map: makeSmokeTexture(),
       transparent: true,
-      alphaTest: 0.08,
-      opacity: 0.86,
+      alphaTest: 0.0,
+      opacity: 0.58,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
@@ -264,8 +264,8 @@ export class FXManager {
       );
     }
     // Small smoke wisp (only for world/bot guns, not right in front of first-person camera)
-    if (spawnWorldSmoke && Math.random() < 0.7 * this.particleScale) {
-      this.spawnSoft(pos.x, pos.y, pos.z, dir.x * 3, 0.6, dir.z * 3, 0.7, 0.22, 0.9, 0.78, 0.78, 0.76, this.fogColor.r, this.fogColor.g, this.fogColor.b, 0, 2);
+    if (spawnWorldSmoke && Math.random() < 0.5 * this.particleScale) {
+      this.spawnSoft(pos.x, pos.y, pos.z, dir.x * 3, 0.6, dir.z * 3, 0.65, 0.2, 0.75, 0.34, 0.34, 0.33, this.fogColor.r * 0.7, this.fogColor.g * 0.7, this.fogColor.b * 0.7, 0, 2);
     }
   }
 
@@ -280,7 +280,7 @@ export class FXManager {
         isSpark ? 1.0 : 0.55, isSpark ? 0.8 : 0.5, isSpark ? 0.3 : 0.42, 12
       );
     }
-    this.spawnSoft(x + nx * 0.15, y + ny * 0.15, z + nz * 0.15, nx * 1.4, 0.8, nz * 1.4, 1.1, 0.28, 1.3, 0.72, 0.7, 0.66, this.fogColor.r, this.fogColor.g, this.fogColor.b, -0.2, 2.5);
+    this.spawnSoft(x + nx * 0.15, y + ny * 0.15, z + nz * 0.15, nx * 1.4, 0.8, nz * 1.4, 1.0, 0.26, 1.2, 0.36, 0.35, 0.32, this.fogColor.r * 0.75, this.fogColor.g * 0.75, this.fogColor.b * 0.75, -0.2, 2.5);
   }
 
   bloodHit(x: number, y: number, z: number): void {
@@ -398,7 +398,7 @@ export class FXManager {
       if (this.expTimer <= 0) this.expLight.intensity = 0;
     }
 
-    // Active smoke grenade clouds emit dense white smoke
+    // Active smoke grenade clouds emit dense light-grey smoke (linear color values ~0.42 -> sRGB ~0.68, not blown-out pure white)
     for (let i = this.smokeZones.length - 1; i >= 0; i--) {
       const s = this.smokeZones[i];
       s.life -= dt;
@@ -406,14 +406,14 @@ export class FXManager {
         this.smokeZones.splice(i, 1);
         continue;
       }
-      s.emitAcc += dt * 38 * this.particleScale;
+      s.emitAcc += dt * 22 * this.particleScale;
       while (s.emitAcc >= 1) {
         s.emitAcc -= 1;
         const a = Math.random() * Math.PI * 2;
         const rr = Math.sqrt(Math.random()) * s.radius * 0.75;
         const px = s.x + Math.cos(a) * rr;
         const pz = s.z + Math.sin(a) * rr;
-        this.spawnSoft(px, this.getGroundY(px, pz) + 0.4 + Math.random() * 2.4, pz, (Math.random() - 0.5) * 0.5, 0.35 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5, 3.8, 4.2, 6.8, 0.84, 0.86, 0.88, 0.82, 0.84, 0.86, -0.05, 1.5);
+        this.spawnSoft(px, this.getGroundY(px, pz) + 0.4 + Math.random() * 2.2, pz, (Math.random() - 0.5) * 0.5, 0.35 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5, 4.0, 4.0, 7.0, 0.42, 0.44, 0.46, 0.3, 0.31, 0.33, -0.05, 1.5);
       }
     }
 

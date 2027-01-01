@@ -36,6 +36,8 @@ const MAX_VEHICLE_ENGAGERS = 2; // cap simultaneous AI anti-armor attackers per 
 const MAX_INFANTRY_ENGAGERS = 2; // max bots deliberately shooting the same infantryman; extras pick another visible target or maneuver
 const AI_GL_ARMOR_RANGE = 42;
 const AI_M82_ARMOR_RANGE = 105;
+const AI_AT_AIR_RANGE = 124; // unguided PF-98 effective max range against aircraft (3D distance; < 140m ground cap)
+const AI_AT_RIFLE_MIN_VEH_DMG = 25; // only true .50 anti-materiel rifles (Barrett 48), not AWM (14) / Mosin (12)
 const COS_FOV_HALF = Math.cos(58 * DEG2RAD); // ~116° FOV cone
 const COS_VEHICLE_FOV = Math.cos(78 * DEG2RAD); // vehicles are loud/large: wider awareness cone
 const tmpDir = new THREE.Vector3();
@@ -184,10 +186,15 @@ export class BotBrainSystem {
         b.targetVehicleId = -1;
         vehTarget = undefined;
       }
-      const effDistVeh = vehTarget ? Math.hypot(vehTarget.pos.x - bot.pos.x, vehTarget.pos.z - bot.pos.z) : Infinity;
-      const canRocket = hasRocketAmmo && effDistVeh <= rocketRange;
-      const canGlArmor = hasGlAmmo && effDistVeh < AI_GL_ARMOR_RANGE;
-      const canSmallArmsArmor = primaryVehDmg >= 12 ? effDistVeh <= AI_M82_ARMOR_RANGE : effDistVeh < 28;
+      // Aircraft range checks use 3D distance so a helicopter flying overhead is not treated as point-blank ground armor.
+      const effDistVeh = vehTarget ? (vehTarget.isAircraft
+        ? Math.hypot(vehTarget.pos.x - bot.pos.x, vehTarget.pos.y + 1.8 - bot.pos.y, vehTarget.pos.z - bot.pos.z)
+        : Math.hypot(vehTarget.pos.x - bot.pos.x, vehTarget.pos.z - bot.pos.z)) : Infinity;
+      const canRocket = hasRocketAmmo && effDistVeh <= (vehTarget?.isAircraft ? AI_AT_AIR_RANGE : rocketRange);
+      const canGlArmor = hasGlAmmo && !!vehTarget && !vehTarget.isAircraft && effDistVeh < AI_GL_ARMOR_RANGE;
+      const isSupportCat = bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR';
+      const smallArmsAirRange = vehTarget?.isAircraft && isSupportCat ? 82 : 28;
+      const canSmallArmsArmor = primaryVehDmg >= AI_AT_RIFLE_MIN_VEH_DMG ? effDistVeh <= AI_M82_ARMOR_RANGE : effDistVeh < smallArmsAirRange;
       const vehiclePreferred = !!vehTarget && (canRocket || canGlArmor || canSmallArmsArmor)
         && !(target && (distEnemy < 13 || (distEnemy < 22 && !canRocket)));
 
@@ -209,8 +216,8 @@ export class BotBrainSystem {
         }
       }
 
-      // Switch back to primary rifle once armor threat is gone (or when special launcher cannot be used).
-      if (!vehiclePreferred && bot.slotIndex === 2 && !bot.reloading && bot.switchCooldown <= 0) {
+      // Switch back to primary rifle once armor threat is gone or when falling back to small-arms suppression.
+      if ((!vehiclePreferred || !(canRocket || canGlArmor)) && bot.slotIndex === 2 && !bot.reloading && bot.switchCooldown <= 0) {
         bot.switchSlot(0, ctx.time);
       }
 
@@ -272,8 +279,8 @@ export class BotBrainSystem {
             this.aimAndShootLauncher(bot, ctx, vehTarget, kind, canRocket ? rocketRange : AI_GL_ARMOR_RANGE, diff, dt);
           }
         } else if (bot.slotIndex === 0) {
-          // M82 .50 anti-materiel or close-range suppression fire on exposed hull.
-          this.aimAndShootInfantry(bot, ctx, null, distVeh, diff, dt, true, vehTarget);
+          // M82 .50 anti-materiel or close-range suppression fire on exposed hull (use 3D range for aircraft).
+          this.aimAndShootInfantry(bot, ctx, null, effDistVeh, diff, dt, true, vehTarget);
         }
 
         // Standoff & evade movement: engineers hold 55-125m, assault GL holds 22-45m, never charge muzzle-first into a tank.
@@ -805,7 +812,8 @@ export class BotBrainSystem {
 
     if (allowFire && dist < canEngageRange && bReady(bot) && yawAligned && pitchAligned) {
       if (bot.fireCooldown <= 0 && bot.currentMag() > 0) {
-        const vsPlayer = target?.isPlayer === true;
+        // Shooting a player-driven vehicle (e.g. helicopter) gets the same anti-snowball burst/spread fairness as shooting the player.
+        const vsPlayer = target?.isPlayer === true || (!!vehicleTarget && (vehicleTarget.playerControlled || vehicleTarget.driver?.isPlayer === true));
         this.fireBotShot(bot, ctx, diff, dist, Math.hypot(bot.vel.x, bot.vel.z) > 1.5, vsPlayer);
         bot.bot!.burstLeft--;
         if (bot.bot!.burstLeft <= 0) {
@@ -823,6 +831,8 @@ export class BotBrainSystem {
             bot.bot!.burstLeft = this.rng.int(diff.burstLength[0], diff.burstLength[1]);
             bot.bot!.burstCooldown = isAuto ? 0.2 + this.rng.next() * 0.3 : (isBolt ? 1.3 + this.rng.next() * 1.0 : 0.36 + this.rng.next() * 0.42);
           }
+          // Infantry small arms are suppression against aircraft, not sustained laser tracking: longer pauses.
+          if (vehicleTarget?.isAircraft) bot.bot!.burstCooldown *= 1.65;
         }
       }
     }
@@ -841,12 +851,15 @@ export class BotBrainSystem {
     const vz = vAny.vel3D ? vAny.vel3D.z : -Math.cos(veh.yaw) * veh.speed;
     const effSpeed = veh.isAircraft ? Math.hypot(vx, vz) : Math.abs(veh.speed);
     const tFlight = Math.min(1.6, Math.hypot(veh.pos.x - bot.pos.x, veh.pos.z - bot.pos.z, veh.pos.y - bot.pos.y) / speed);
-    const predX = veh.pos.x + vx * tFlight * 0.85;
-    const predZ = veh.pos.z + vz * tFlight * 0.85;
+    // Unguided AT rockets lead less perfectly on fast player-piloted vehicles; AI-piloted helis get tracked better by AI gunners.
+    const targetIsPlayerVeh = !!(veh.playerControlled || veh.driver?.isPlayer);
+    const leadFactor = veh.isAircraft ? (targetIsPlayerVeh ? 0.42 : 0.68) : (targetIsPlayerVeh ? 0.68 : 0.88);
+    const predX = veh.pos.x + vx * tFlight * leadFactor;
+    const predZ = veh.pos.z + vz * tFlight * leadFactor;
     void effSpeed;
     // Ballistic drop compensation (game launcher spawns along exact dir*speed with no hidden upward boost).
     const drop = 0.5 * gravity * tFlight * tFlight;
-    const aimY = veh.pos.y + (veh.isAircraft ? 2.2 : 1.35) + vy * tFlight * 0.6 + drop;
+    const aimY = veh.pos.y + (veh.isAircraft ? 2.2 : 1.35) + vy * tFlight * (veh.isAircraft ? 0.3 : 0.6) + drop;
 
     bot.eyePosition(tmpEye);
     tmpAimDir.set(predX - tmpEye.x, aimY - tmpEye.y, predZ - tmpEye.z).normalize();
@@ -863,8 +876,10 @@ export class BotBrainSystem {
     if (dist > maxRange || b.reactionTimer > 0) return;
     if (Math.abs(wrapAngle(desiredYaw - bot.yaw)) > 0.07 || Math.abs(desiredPitch - bot.pitch) > 0.07) return;
 
-    // Human gunner dispersion: much less sniper-like than before so long shots miss/spread damage instead of alpha-deleting armor.
-    const spreadRad = diff.aimErrorDeg * 0.46 * (1 + dist / 210) * DEG2RAD;
+    // Human gunner dispersion: player-driven vehicles get extra dispersion so AI rockets don't form laser-sniper crossfires.
+    const airSpreadMult = veh.isAircraft ? (targetIsPlayerVeh ? 2.7 : 1.85) : 1;
+    const playerVehMult = targetIsPlayerVeh ? diff.playerSpreadMult * 1.2 : 1;
+    const spreadRad = diff.aimErrorDeg * 0.46 * (1 + dist / 210) * DEG2RAD * airSpreadMult * playerVehMult;
     tmpRight.crossVectors(tmpAimDir, WORLD_UP).normalize();
     tmpUp.crossVectors(tmpRight, tmpAimDir).normalize();
     const shotDir = tmpDir.copy(tmpAimDir)
@@ -1002,14 +1017,27 @@ export class BotBrainSystem {
     const rocketRange = this.rocketRangeFor(diff);
     const canRocket = bot.classId === 'engineer' && (bot.specialLoaded > 0 || bot.specialAmmoPool > 0);
     const hasGlAmmo = bot.classId === 'assault' && (bot.specialLoaded > 0 || bot.specialAmmoPool > 0);
-    const vehSight = canRocket ? rocketRange : bot.primaryStats.vehicleDamage >= 12 ? AI_M82_ARMOR_RANGE : hasGlAmmo ? AI_GL_ARMOR_RANGE + 12 : 85;
+    const vehSight = canRocket ? Math.max(rocketRange, AI_AT_AIR_RANGE) : bot.primaryStats.vehicleDamage >= AI_AT_RIFLE_MIN_VEH_DMG ? AI_M82_ARMOR_RANGE : hasGlAmmo ? AI_GL_ARMOR_RANGE + 12 : 85;
 
     for (const v of ctx.vehicles) {
       if (!v.alive || v.team === bot.team) continue;
       const dx = v.pos.x - bot.pos.x, dz = v.pos.z - bot.pos.z;
-      const dSq = dx * dx + dz * dz;
+      const dyV = v.isAircraft ? (v.pos.y + 1.8 - (bot.pos.y + 1.6)) : 0;
+      const dSq = dx * dx + dz * dz + dyV * dyV; // 3D distance for aircraft: high hover != point blank
       if (dSq > vehSight * vehSight) continue;
       const dist = Math.sqrt(dSq);
+      // Capability & altitude gates for aircraft: AT launchers max 95m 3D; non-AMR small arms only within 28m 3D; GL not used vs air.
+      if (v.isAircraft) {
+        if (canRocket) {
+          if (dist > AI_AT_AIR_RANGE) continue;
+        } else if (bot.primaryStats.vehicleDamage >= AI_AT_RIFLE_MIN_VEH_DMG) {
+          if (dist > AI_M82_ARMOR_RANGE) continue;
+        } else if (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR') {
+          if (dist > 85) continue;
+        } else if (dist > 28) {
+          continue;
+        }
+      }
       // Spawn/base vehicle protection and per-vehicle anti-armor squad cap
       if (ctx.isBotVehicleTargetProtected?.(v, bot, dist)) continue;
       if (b.targetVehicleId !== v.id) {
@@ -1030,7 +1058,7 @@ export class BotBrainSystem {
 
       let vScore = v.isAircraft ? dist * 1.45 : dist;
       if (canRocket) vScore *= 0.78;
-      else if (bot.primaryStats.vehicleDamage >= 12) vScore *= 0.85;
+      else if (bot.primaryStats.vehicleDamage >= AI_AT_RIFLE_MIN_VEH_DMG) vScore *= 0.85;
       else if (hasGlAmmo && dist < AI_GL_ARMOR_RANGE) vScore *= 0.9;
       else vScore += 100;
       if (vScore < bestVehScore) {
@@ -1151,9 +1179,10 @@ export class BotBrainSystem {
   }
 
   private shouldTrackVehicleInMove(bot: Soldier, veh: Vehicle, dist: number): boolean {
-    void veh;
-    if (bot.classId === 'engineer' && (bot.specialLoaded > 0 || bot.specialAmmoPool > 0)) return dist < 128;
-    if (bot.primaryStats.vehicleDamage >= 12) return dist < AI_M82_ARMOR_RANGE;
+    const isAir = veh.isAircraft;
+    if (bot.classId === 'engineer' && (bot.specialLoaded > 0 || bot.specialAmmoPool > 0)) return dist < (isAir ? AI_AT_AIR_RANGE : 128);
+    if (bot.primaryStats.vehicleDamage >= AI_AT_RIFLE_MIN_VEH_DMG) return dist < AI_M82_ARMOR_RANGE;
+    if (isAir && (bot.primaryStats.def.category === 'LMG' || bot.primaryStats.def.category === 'DMR')) return dist < 82;
     return dist < 28;
   }
 

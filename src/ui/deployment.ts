@@ -1,4 +1,4 @@
-import { CLASSES, CLASS_LIST, FACTIONS, MODE_INFO } from '../config/balance';
+import { CLASSES, CLASS_LIST, FACTIONS, teamUIColor } from '../config/balance';
 import type { ClassId } from '../core/settings';
 import { getAttachment } from '../combat/attachments';
 import { computeStats } from '../combat/gunsmith/pipeline';
@@ -131,69 +131,76 @@ export class DeploymentUI {
 
     const allowedPrimaries = weaponsByCategory('ALL').filter((w) => cls.allowedPrimary.includes(w.category));
 
+    const tk = this.ticketSnapshot(s);
     this.root.innerHTML = `
       <div class="dp-topbar">
-        <div>
-          <h2>战术部署 · ${s.map.name}</h2>
-          <div style="font-size:12.5px;color:#94a3b8;margin-top:3px">
-            模式：${s.mode!.modeId === 'breakthrough' ? '突破战线（攻防）' : s.mode!.modeId === 'conquest' ? '全面征服（占领）' : '全面冲突（团队死斗）'}
-             ｜ 我方阵营：<b style="color:${FACTIONS[s.playerTeam].color}">${FACTIONS[s.playerTeam].name}</b>
-            ${s.mode!.modeId === 'breakthrough' ? ` ｜ 当前战线：<b style="color:#fbbf24">${'ABCD'[(s.mode as any).sectorIndex]} 区</b>` : ''}
+        <div class="dp-title-block">
+          <div class="dp-kicker">DEPLOYMENT // 战术部署</div>
+          <h2>${s.map.name}</h2>
+          <div class="dp-meta">
+            <span>${s.mode!.modeId === 'breakthrough' ? '突破战线' : s.mode!.modeId === 'conquest' ? '全面征服' : '全面冲突'}</span>
+            <span>我方 <b>${FACTIONS[s.playerTeam].name}</b></span>
+            ${s.mode!.modeId === 'breakthrough' ? `<span>战线 <b class="warn">${'ABCD'[(s.mode as any).sectorIndex]} 区</b></span>` : ''}
           </div>
         </div>
-        <div style="display:flex;gap:8px">
+        <div class="dp-ticket-summary">
+          <div class="dp-ts friendly"><span id="dp-tk-my-role">${tk.myRole}</span><b id="dp-tk-my">${tk.myVal}</b></div>
+          <div class="dp-ts-time"><b id="dp-timer">${tk.time}</b><span>剩余时间</span></div>
+          <div class="dp-ts enemy"><b id="dp-tk-en">${tk.enVal}</b><span id="dp-tk-en-role">${tk.enRole}</span></div>
+        </div>
+        <div class="dp-top-actions">
           <button id="dp-gunsmith" class="accent-btn">${icon('wrench', 14)}<span>军械库改装</span></button>
           <button id="dp-back">返回主菜单</button>
         </div>
       </div>
 
       <div class="dp-body">
-        <div class="dp-col">
-          <div class="section-label">兵种选择</div>
+        <div class="dp-col dp-loadout-col">
+          <div class="section-label"><span>兵种配置</span><small>SQUAD KIT</small></div>
           <div class="dp-class-tabs">
             ${CLASS_LIST.map((c) => `<button class="dp-cls ${c.id === this.selectedClass ? 'active' : ''}" data-cls="${c.id}" title="${c.description}">${icon(c.icon, 18)}<span>${c.name}</span></button>`).join('')}
           </div>
 
           <div class="weapon-card-box">
-            <div style="font-size:10.5px;color:#94a3b8">主武器 · ${cls.allowedPrimary.join('/')}</div>
+            <div class="wc-kicker"><span>主武器</span><b>${cls.allowedPrimary.join(' / ')}</b></div>
             <h4>${getWeaponDef(lo.primary.weaponId).name}</h4>
-            <div class="wc-meta">伤害 ${pStats.damageNear} / RPM ${pStats.rpm} / 弹匣 ${pStats.magSize} / 换弹 ${pStats.reloadTime}s</div>
+            <div class="wc-stats"><div><span>伤害</span><b>${pStats.damageNear}</b></div><div><span>RPM</span><b>${pStats.rpm}</b></div><div><span>弹匣</span><b>${pStats.magSize}</b></div><div><span>换弹</span><b>${pStats.reloadTime}s</b></div></div>
             <div class="attach-mini-list">
               ${Object.values(lo.primary.attachments).filter((id) => id && !id.includes('std') && !id.includes('none') && id !== 'optic_iron' && id !== 'ammo_std').map((id) => `<span>${getAttachment(id)?.short ?? ''}</span>`).join('')}
             </div>
-            <div style="margin-top:8px">
-              <select id="dp-primary-select" style="width:100%;font-size:12px;padding:5px">
-                ${allowedPrimaries.map((w) => `<option value="${w.id}" ${lo.primary.weaponId === w.id ? 'selected' : ''}>${w.name}（${w.category} · ${w.tag}）</option>`).join('')}
-              </select>
-            </div>
+            <select id="dp-primary-select" class="wc-select">
+              ${allowedPrimaries.map((w) => `<option value="${w.id}" ${lo.primary.weaponId === w.id ? 'selected' : ''}>${w.name}（${w.category} · ${w.tag}）</option>`).join('')}
+            </select>
           </div>
 
           <div class="weapon-card-box">
-            <div style="font-size:10.5px;color:#94a3b8">副武器 · 全兵种手枪通用</div>
+            <div class="wc-kicker"><span>副武器 · 全兵种通用</span><b>HG</b></div>
             <h4>${getWeaponDef(lo.secondary.weaponId).name}</h4>
-            <div class="wc-meta">伤害 ${sStats.damageNear} / RPM ${sStats.rpm} / 弹匣 ${sStats.magSize}</div>
-            <select id="dp-secondary-select" style="width:100%;font-size:12px;padding:5px;margin-top:6px">
+            <div class="wc-stats compact"><div><span>伤害</span><b>${sStats.damageNear}</b></div><div><span>RPM</span><b>${sStats.rpm}</b></div><div><span>弹匣</span><b>${sStats.magSize}</b></div></div>
+            <select id="dp-secondary-select" class="wc-select">
               ${weaponsByCategory('HG').map((w) => `<option value="${w.id}" ${lo.secondary.weaponId === w.id ? 'selected' : ''}>${w.name}（${w.tag}）</option>`).join('')}
             </select>
           </div>
 
-          <div style="font-size:11.5px;color:#94a3b8;line-height:1.65;background:rgba(56,189,248,0.06);padding:9px;border-radius:5px">
-            <b style="color:#7dd3fc">${cls.name}专属（X 键）</b>：${cls.specialDesc}
+          <div class="dp-special-box">
+            <div class="dps-title">${icon(cls.icon, 14)}<b>${cls.name}专属</b><kbd>X</kbd></div>
+            <p>${cls.specialDesc}</p>
           </div>
         </div>
 
-        <div class="dp-col dp-map-wrap" style="background:transparent;border:none;padding:0">
+        <div class="dp-col dp-map-wrap">
+          <div class="dp-map-tag">${icon('radar', 13)}<span>实时战术俯瞰</span><b>${s.map.name}</b><i class="dp-map-north">N ↑</i></div>
           <canvas id="deploy-map-canvas" width="760" height="760"></canvas>
-          <div class="dp-map-hint">点击地图上的绿色/蓝色光环或队友标记选择部署点 · 实时战术俯瞰</div>
+          <div class="dp-map-hint">左键点击蓝色光环选点 · 右键地图就近部署 · 金色光环为当前选点</div>
         </div>
 
-        <div class="dp-col">
-          <div class="section-label">选择部署位置（${this.options.length}）</div>
+        <div class="dp-col dp-spawn-col">
+          <div class="section-label" id="dp-spawn-count-label"><span>部署位置（${this.options.length}）</span><small>SPAWN POINTS</small></div>
           <div class="spawn-list" id="dp-spawn-list">
             ${this.renderSpawnListItems()}
           </div>
-          <button id="dp-deploy-btn" class="primary-btn deploy-btn">部署入场</button>
-          <div style="font-size:11px;color:#94a3b8;margin-top:8px;text-align:center">部署后自动进行空降镜头并锁定鼠标</div>
+          <button id="dp-deploy-btn" class="primary-btn deploy-btn">${icon('play', 14)}<span>部署入场</span></button>
+          <div class="dp-deploy-note">确认位置与兵种后入场 · 自动锁定鼠标</div>
         </div>
       </div>
     `;
@@ -280,21 +287,41 @@ export class DeploymentUI {
   }
 
   private renderSpawnListItems(): string {
-    return this.options.map((o) => `
-      <div class="spawn-item ${o.id === this.selectedSpawnId ? 'selected' : ''}" data-sid="${o.id}">
-        <h5>${icon(o.type === 'base' ? 'base' : o.type === 'point' ? 'flag' : 'users', 14)}<span>${o.label}</span></h5>
+    return this.options.map((o, i) => `
+      <div class="spawn-item ${o.id === this.selectedSpawnId ? 'selected' : ''}" data-sid="${o.id}" tabindex="0" role="button">
+        <h5><span class="sp-index">${String(i + 1).padStart(2, '0')}</span>${icon(o.type === 'base' ? 'base' : o.type === 'point' ? 'flag' : 'users', 13)}<span>${o.label}</span></h5>
         <span>${o.sublabel}</span>
       </div>
     `).join('');
   }
 
+  private ticketSnapshot(s: BattleSession): { myVal: string; enVal: string; myRole: string; enRole: string; time: string } {
+    const m = s.mode!;
+    const enemy = s.playerTeam === 0 ? 1 : 0;
+    const isBt = m.modeId === 'breakthrough';
+    const atk = isBt ? ((m as any).attackerTeam as number) : -1;
+    const fmt = (team: number) => (isBt && team !== atk) ? '∞' : `${Math.max(0, Math.ceil(m.teamTickets[team]))}`;
+    const secs = Math.max(0, Math.floor(m.timeRemaining));
+    return {
+      myVal: fmt(s.playerTeam), enVal: fmt(enemy),
+      myRole: isBt ? (s.playerTeam === atk ? '进攻兵力' : '防守兵力') : (m.ticketsAreKills ? '我方击杀' : '我方兵力'),
+      enRole: isBt ? (enemy === atk ? '进攻兵力' : '防守兵力') : (m.ticketsAreKills ? '敌方击杀' : '敌方兵力'),
+      time: `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`,
+    };
+  }
+
   private bindSpawnListClicks(container: ParentNode): void {
     container.querySelectorAll('.spawn-item').forEach((el) => {
-      el.addEventListener('click', () => {
+      const choose = () => {
         this.selectedSpawnId = (el as HTMLElement).dataset.sid!;
         container.querySelectorAll('.spawn-item').forEach((sib) => {
           sib.classList.toggle('selected', (sib as HTMLElement).dataset.sid === this.selectedSpawnId);
         });
+      };
+      el.addEventListener('click', choose);
+      el.addEventListener('keydown', (ev) => {
+        const e = ev as KeyboardEvent;
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); }
       });
     });
   }
@@ -319,10 +346,14 @@ export class DeploymentUI {
           listEl.innerHTML = this.renderSpawnListItems();
           this.bindSpawnListClicks(listEl);
         }
-        const label = this.root.querySelector('.dp-col .section-label');
-        if (label && label.textContent?.startsWith('选择部署位置')) label.textContent = `选择部署位置（${this.options.length}）`;
+        const label = this.root.querySelector('#dp-spawn-count-label span');
+        if (label) label.textContent = `部署位置（${this.options.length}）`;
       }
     }
+    const tk = this.ticketSnapshot(this.session);
+    const set = (id: string, val: string) => { const el = this.root.querySelector(id); if (el && el.textContent !== val) el.textContent = val; };
+    set('#dp-tk-my', tk.myVal); set('#dp-tk-en', tk.enVal); set('#dp-timer', tk.time);
+    set('#dp-tk-my-role', tk.myRole); set('#dp-tk-en-role', tk.enRole);
     this.drawMapLive();
   }
 
@@ -343,7 +374,7 @@ export class DeploymentUI {
       for (const ps of s.mode.points) {
         const [px, pz] = toPx(ps.def.x, ps.def.z);
         const r = ps.def.radius * scale;
-        const col = ps.owner === 0 ? '#38bdf8' : ps.owner === 1 ? '#ff6b3d' : '#94a3b8';
+        const col = ps.owner === -1 ? '#cbd5e1' : teamUIColor(ps.owner as 0 | 1, s.playerTeam);
         ctx.fillStyle = ps.locked ? 'rgba(120,130,140,0.08)' : `${col}22`;
         ctx.strokeStyle = ps.contested ? (Math.floor(Date.now() / 300) % 2 === 0 ? '#ffffff' : col) : col;
         ctx.lineWidth = ps.locked ? 1.5 : 2.5;
@@ -381,7 +412,7 @@ export class DeploymentUI {
     for (const sol of s.soldiers) {
       if (!sol.alive || sol.isPlayer || sol.team !== s.playerTeam) continue;
       const [px, pz] = toPx(sol.pos.x, sol.pos.z);
-      ctx.fillStyle = '#38bdf8';
+      ctx.fillStyle = '#5bbcff';
       ctx.beginPath(); ctx.arc(px, pz, 3.2, 0, Math.PI * 2); ctx.fill();
     }
 
@@ -415,7 +446,7 @@ export class DeploymentUI {
     for (const v of s.vehicles) {
       if (!v.alive) continue;
       const [px, pz] = toPx(v.pos.x, v.pos.z);
-      ctx.fillStyle = v.team === s.playerTeam ? '#60a5fa' : '#ef4444';
+      ctx.fillStyle = teamUIColor(v.team, s.playerTeam);
       if (v.isAircraft) {
         ctx.beginPath(); ctx.arc(px, pz, 5.5, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.6;
@@ -431,7 +462,7 @@ export class DeploymentUI {
     for (const o of this.options) {
       const [px, pz] = toPx(o.x, o.z);
       const sel = o.id === this.selectedSpawnId;
-      ctx.strokeStyle = sel ? '#fbbf24' : o.type === 'squad' ? '#a78bfa' : '#4ade80';
+      ctx.strokeStyle = sel ? '#f6bd4b' : o.type === 'squad' ? '#63d7a3' : '#5bbcff';
       ctx.lineWidth = sel ? 3.5 : 2;
       ctx.beginPath(); ctx.arc(px, pz, sel ? 14 : 9, 0, Math.PI * 2); ctx.stroke();
       if (sel) {
@@ -447,14 +478,5 @@ export class DeploymentUI {
       }
     }
 
-    // Compass N
-    ctx.fillStyle = '#fbbf24';
-    ctx.font = 'bold 15px sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('N', 16, 26);
-    ctx.beginPath(); ctx.moveTo(36, 15); ctx.lineTo(39.5, 23); ctx.lineTo(32.5, 23); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '11px sans-serif';
-    ctx.fillText(s.map.name, 47, 25);
   }
 }

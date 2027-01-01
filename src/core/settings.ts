@@ -13,6 +13,7 @@ export interface GameSettings {
   difficulty: DifficultyLevel;
   squadSize: 16 | 24 | 32; // per team -> 32 / 48 / 64 total
   invertY: boolean;
+  hudScale: number; // 0.85 ~ 1.15 peripheral HUD scale
 }
 
 const KEY = 'wz_settings_v1';
@@ -26,6 +27,7 @@ const DEFAULTS: GameSettings = {
   difficulty: 'standard',
   squadSize: 16,
   invertY: false,
+  hudScale: 1,
 };
 
 export function loadSettings(): GameSettings {
@@ -57,6 +59,7 @@ export function sanitizeSettings(s: GameSettings): GameSettings {
     difficulty: s.difficulty === 'recruit' || s.difficulty === 'elite' ? s.difficulty : 'standard',
     squadSize: s.squadSize === 32 ? 32 : s.squadSize === 24 ? 24 : 16,
     invertY: Boolean(s.invertY),
+    hudScale: clamp(finiteOr(s?.hudScale, 1), 0.85, 1.15),
   };
 }
 

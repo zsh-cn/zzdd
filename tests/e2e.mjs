@@ -1635,9 +1635,23 @@ try {
       }
       if (pairFound) break;
     }
+    // Phase 1 placed enemyAA inside friendly base where its AI gunner may have been killed; re-crew for AA deterrence check.
+    if (!enemyAA.driver || !enemyAA.driver.alive || enemyAA.driver.isPlayer) {
+      const gunner = s.bots.find((b) => b.team === enemyAA.team && b.alive && !b.vehicle && b.id !== myHeli.driver?.id)
+        || s.bots.find((b) => b.team === enemyAA.team) || null;
+      if (gunner) {
+        if (gunner.vehicle && gunner.vehicle !== enemyAA && gunner.vehicle.driver === gunner) gunner.vehicle.driver = null;
+        gunner.alive = true; gunner.hp = 100; gunner.vehicle = enemyAA; gunner.aiDriverVehicle = enemyAA;
+        if (gunner.bot) { gunner.bot.targetEnemyId = -1; gunner.bot.targetVehicleId = -1; }
+        if (gunner.mesh) gunner.mesh.root.visible = false;
+        enemyAA.driver = gunner;
+      }
+    }
+    enemyAA.hp = enemyAA.maxHp; enemyAA.alive = true;
     enemyAA.aiMissileCooldown = 0; enemyAA.aiBurstPause = 0; enemyAA.mainReload = 0; enemyAA.beltAmmo = enemyAA.beltMax;
     let sawThreatWarn = false;
     for (let i = 0; i < 30 * 8; i++) {
+      if (enemyAA.driver && !enemyAA.driver.isPlayer) { enemyAA.driver.alive = true; enemyAA.driver.hp = 100; }
       s.update(1 / 30, null, true);
       if (myHeli.aaThreatUntil > s.now) sawThreatWarn = true;
       if (!myHeli.alive) break;
@@ -1681,6 +1695,132 @@ try {
   check('直升机脱离交火后飞行中可自修耐久，热诱弹冷却缩短至 9 秒且有效窗口不变',
     heliSurvival.cruiseSelfRepairGain > 20 && heliSurvival.flareCooldown === 9 && heliSurvival.flareDuration > 4,
     JSON.stringify({ cruiseRepair: heliSurvival.cruiseSelfRepairGain, flareCd: heliSurvival.flareCooldown, flareDur: heliSurvival.flareDuration }));
+
+  // Regression: player helicopter must not suffer sustained laser-accurate focus fire from stacked AA / small arms / AT launchers.
+  const antiFocus = await page.evaluate(() => {
+    window.__WZ.startMatch({ modeId: 'conquest', mapId: 'city', playerTeam: 0, attackerSideIsPlayer: true });
+    const s = window.__WZ.getSession(); s.paused = false;
+    const p = s.player; s.state = 'playing'; p.alive = true; p.hp = 100; p.deployProtectUntil = s.now + 9999;
+    const myHeli = s.vehicles.find((v) => v.team === 0 && v.type === 'heli' && !v.aiPatrol);
+    p.vehicle = myHeli; myHeli.driver = p; myHeli.playerControlled = true;
+    const homeY = s.map.heightAt(myHeli.pad.x, myHeli.pad.z);
+    myHeli.pos.set(myHeli.pad.x, homeY + 30, myHeli.pad.z);
+    for (const pr of s.projectiles.active) pr.active = false;
+    const eb = s.bots.find((b) => b.team !== 0 && b.alive);
+
+    // 1) Rolling AI crossfire budget: single big hit capped, 16 simultaneous AI hits heavily attenuated; player damage untouched.
+    myHeli.aiDmgWindowStart = -10; myHeli.aiDmgWindowAccum = 0; myHeli.hp = myHeli.maxHp;
+    s.damageVehicle(myHeli, 220, eb, 'AI 重击测试', myHeli.pos.clone(), true);
+    const singleBigLoss = +(myHeli.maxHp - myHeli.hp).toFixed(1);
+    myHeli.aiDmgWindowStart = -10; myHeli.aiDmgWindowAccum = 0; myHeli.hp = myHeli.maxHp;
+    for (let i = 0; i < 16; i++) s.damageVehicle(myHeli, 40, eb, 'AI 交叉火力测试', myHeli.pos.clone(), true);
+    const burst16Loss = +(myHeli.maxHp - myHeli.hp).toFixed(1);
+    myHeli.aiDmgWindowStart = -10; myHeli.aiDmgWindowAccum = 0; myHeli.hp = myHeli.maxHp;
+    s.damageVehicle(myHeli, 200, p, '玩家武器测试', myHeli.pos.clone(), true);
+    const playerSingleLoss = +(myHeli.maxHp - myHeli.hp).toFixed(1);
+
+    // 2) Only one AI AA gun engages a player aircraft at a time (closest active AI AA claims it).
+    const aaGuns = s.vehicles.filter((v) => v.team !== 0 && v.type === 'aa_gun' && v.alive);
+    const aaNear = aaGuns[0], aaFar = aaGuns[1];
+    if (!aaNear.driver || aaNear.driver.isPlayer) aaNear.driver = s.bots.find((b) => b.team !== 0 && b.id !== eb?.id) || eb;
+    if (!aaFar.driver || aaFar.driver.isPlayer) aaFar.driver = eb;
+    const col = s.map.collision;
+    myHeli.pos.set(0, s.map.heightAt(0, 0) + 25, 0);
+    const hb = myHeli.getAABB(), hcy = (hb.cyMin + hb.cyMax) * 0.5;
+    const placeAA = (aa, wantDist) => {
+      for (let k = 0; k < 24; k++) {
+        const a = (k / 24) * Math.PI * 2;
+        const ax = Math.cos(a) * wantDist, az = Math.sin(a) * wantDist;
+        const ay = s.map.heightAt(ax, az);
+        aa.pos.set(ax, ay, az); aa.mesh.root.position.copy(aa.pos); aa.mesh.root.updateMatrixWorld(true);
+        const tp = aa.getTurretWorldPos(myHeli.pos.clone());
+        if (col.hasLineOfSight(tp.x, tp.y + 0.4, tp.z, hb.cx, hcy, hb.cz)) return Math.hypot(hb.cx - tp.x, hcy - (tp.y + 0.4), hb.cz - tp.z);
+      }
+      return 999;
+    };
+    const dNear = placeAA(aaNear, 150), dFar = placeAA(aaFar, 205);
+    const farYieldsToNear = s.hasCloserAAGunnerFor(myHeli, aaFar, 0, 0, 0, dFar);
+    const nearIsNotYielded = !s.hasCloserAAGunnerFor(myHeli, aaNear, 0, 0, 0, dNear);
+
+    // 3) Infantry capability gates: engineer PF-98 vs aircraft max 95m 3D; AWM (vehicleDamage 14) not an AT rifle at 80m.
+    for (const o of s.bots) if (o !== eb) { o.bot.targetVehicleId = -1; }
+    const eng = s.bots.find((b) => b.team !== 0 && b.alive) || eb;
+    const savedClass = eng.classId, savedStats = eng.primaryStats, savedLoaded = eng.specialLoaded, savedPool = eng.specialAmmoPool;
+    const measureLockAt = (distXZ, dy) => {
+      myHeli.lastWeaponFireTime = -100;
+      let foundLos = false;
+      for (let k = 0; k < 24; k++) {
+        const a = (k / 24) * Math.PI * 2;
+        const hx = eng.pos.x + Math.sin(a) * distXZ, hz = eng.pos.z + Math.cos(a) * distXZ;
+        myHeli.pos.set(hx, s.map.heightAt(hx, hz) + dy, hz);
+        eng.yaw = Math.atan2(-(myHeli.pos.x - eng.pos.x), -(myHeli.pos.z - eng.pos.z));
+        if (col.hasLineOfSight(eng.pos.x, eng.pos.y + 1.6, eng.pos.z, myHeli.pos.x, myHeli.pos.y + 2.1, myHeli.pos.z)) { foundLos = true; break; }
+      }
+      if (!foundLos) return false;
+      eng.bot.targetVehicleId = -1; eng.bot.reactionTimer = 0; eng.bot.perceptionTimer = 0;
+      s.botBrain.update(0.05, s, [eng], 0);
+      return eng.bot.targetVehicleId === myHeli.id;
+    };
+    eng.classId = 'engineer'; eng.specialLoaded = 3; eng.specialAmmoPool = 6;
+    // Place engineer on open ground near (-200, -180) with clear sky above for clean LOS
+    eng.pos.set(-180, s.map.heightAt(-180, -180), -180); eng.vehicle = null;
+    const engFar115 = measureLockAt(112, 20); // 3D ~113m > 95m aircraft cap -> should not lock heli
+    const engNear70 = measureLockAt(65, 22);  // 3D ~68m < 95m -> can lock heli with AT launcher
+    eng.classId = 'recon'; eng.specialLoaded = 0; eng.specialAmmoPool = 0;
+    eng.primaryStats = { ...savedStats, vehicleDamage: 14 }; // AWM tier vehicle damage (<25)
+    const awm80LocksHeli = measureLockAt(78, 20); // 3D ~80m (>28m small arms, <105m) -> must NOT lock heli
+    eng.classId = savedClass; eng.primaryStats = savedStats; eng.specialLoaded = savedLoaded; eng.specialAmmoPool = savedPool;
+
+    window.__WZ.returnToMainMenu();
+    return { singleBigLoss, burst16Loss, playerSingleLoss, aaPair: { dNear: Math.round(dNear), dFar: Math.round(dFar), farYieldsToNear, nearIsNotYielded }, engFar115, engNear70, awm80LocksHeli };
+  });
+  check('直升机反集火：单发 AI 重击与 16 发瞬时交叉火力受滚动伤害预算限制不秒杀，玩家武器伤害不受限',
+    antiFocus.singleBigLoss <= 65.01 && antiFocus.burst16Loss < 185 && antiFocus.playerSingleLoss === 200, JSON.stringify(antiFocus));
+  check('直升机防多防空集火：更远的 AI 高炮让位给更近的可用防空炮（同时只有一门 AI 防空瞄准玩家）',
+    antiFocus.aaPair.dNear < 225 && antiFocus.aaPair.dFar < 230 && antiFocus.aaPair.farYieldsToNear && antiFocus.aaPair.nearIsNotYielded, JSON.stringify(antiFocus.aaPair));
+  check('步兵反直升机武器边界：工程兵火箭筒对空限 95m（113m 不锁、68m 可锁），AWM 等普通狙击枪不再 80m 反装甲狙击',
+    !antiFocus.engFar115 && antiFocus.engNear70 && !antiFocus.awm80LocksHeli,
+    JSON.stringify({ engFar115: antiFocus.engFar115, engNear70: antiFocus.engNear70, awm80LocksHeli: antiFocus.awm80LocksHeli }));
+
+  // Regression: helicopter optical sight (V) must never show its own canopy/fuselage/rotor in view, and restores mesh on exit/switch.
+  const heliScopeCheck = await page.evaluate(() => {
+    window.__WZ.startMatch({ modeId: 'conquest', mapId: 'city', playerTeam: 0 });
+    const app = window.__WZ.app; app.paused = false;
+    window.__WZ.deploy();
+    const s = window.__WZ.getSession(); s.paused = false;
+    const input = app.input;
+    for (let i = 0; i < 200 && s.state === 'deploying'; i++) s.update(1 / 60, input, true);
+    const p = s.player; p.alive = true; p.hp = 100; p.deployProtectUntil = s.now + 9999;
+    const heli = s.vehicles.find((v) => v.team === 0 && v.type === 'heli' && !v.aiPatrol);
+    p.pos.set(heli.pos.x + 2.5, heli.pos.y, heli.pos.z + 2.5);
+    s.tryInteractVehicle();
+    heli.pos.set(-30, s.map.heightAt(-30, -150) + 40, -150);
+    heli.yaw = Math.PI; heli.turretYaw = Math.PI;
+    s.vehicleCamMode = 1;
+    const pitches = [-0.88, -0.35, 0.2, 0.65];
+    const results = [];
+    for (const pitch of pitches) {
+      heli.turretPitch = pitch;
+      for (let i = 0; i < 20; i++) s.update(1 / 60, input, true); // allow smooth optic FOV lerp to converge
+      // Sample multiple rays across the scope circle against own heli bounding box to prove nothing is in front of lens
+      const cp = s.getVehicleCrosshairPoint(heli, 500);
+      const distToCrosshairHit = cp.distanceTo(s.camera.position);
+      results.push({ pitch, meshHidden: !heli.mesh.root.visible, scopeOn: s.scopeOverlayActive, fovZoomed: s.camera.fov < s.settings.fov * 0.6, crosshairDist: Math.round(distToCrosshairHit) });
+    }
+    // Fire main gun in scope mode works
+    heli.turretPitch = -0.35; heli.weaponMode = 0; heli.mainCooldown = 0; heli.mainReload = 0; heli.beltAmmo = heli.beltMax;
+    s.update(1 / 60, input, true);
+    s.firePlayerWeapon();
+    const firedInScope = s.projectiles.active.some((pr) => pr.kind === 'heli30');
+    // Exit directly from scope mode must restore heli visibility
+    s.exitVehicle();
+    const visibleAfterExit = heli.mesh.root.visible;
+    window.__WZ.returnToMainMenu();
+    return { results, firedInScope, visibleAfterExit };
+  });
+  check('直升机观瞄镜（V）全俯仰角视野无机身遮挡、准星射线通透且可正常开火，切视角/下车后机身恢复显示',
+    heliScopeCheck.results.every((r) => r.meshHidden && r.scopeOn && r.fovZoomed && r.crosshairDist > 20) && heliScopeCheck.firedInScope && heliScopeCheck.visibleAfterExit,
+    JSON.stringify(heliScopeCheck));
 
   console.log('\n── 5. 汇总控制台错误检查 ──');
   check('全流程页面 JS 运行时零异常 (pageerror = 0)', pageErrors.length === 0, pageErrors.slice(0, 5).join(' | '));

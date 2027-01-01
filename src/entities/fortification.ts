@@ -213,7 +213,7 @@ export class FortificationManager {
         }
       }
       c.beacon.rotation.y = time * 0.8;
-      c.beacon.visible = c.life !== Infinity; // only player-placed crates show ring
+      c.beacon.visible = true; // show aura ring on map static crates too so C-point boxes are easy to find
     }
     for (const m of this.mines) {
       if (m.armedTimer > 0) m.armedTimer -= dt;

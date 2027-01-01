@@ -17,6 +17,8 @@ import { GunsmithUI } from './ui/gunsmithUI';
 import { HUD } from './ui/hud';
 import { ScoreboardUI } from './ui/scoreboard';
 import { EndScreenUI } from './ui/endScreen';
+import { initMeritStore, onMeritChange, awardMeritForMatch, getMeritProfile } from './core/merit';
+import type { MeritMatchSummary } from './core/merit';
 
 type AppMode = 'menu' | 'gunsmith' | 'deploy' | 'playing' | 'range' | 'ended';
 
@@ -90,6 +92,14 @@ class WarZoneApp {
     // Start main menu with live 3D battlefield flyover
     this.startMenuPreview(this.mainMenu.config.mapId);
     this.exposeTestAPI();
+
+    // Hydrate persistent IndexedDB merit profile (merges with localStorage mirror) and refresh menu card
+    onMeritChange(() => {
+      if (this.appMode === 'menu' && !this.mainMenu.root.classList.contains('hidden')) this.mainMenu.refreshMerit();
+    });
+    initMeritStore().then(() => {
+      if (this.appMode === 'menu') this.mainMenu.refreshMerit();
+    }).catch(() => {});
 
     window.addEventListener('resize', () => this.onResize());
     this.onResize();
@@ -242,7 +252,7 @@ class WarZoneApp {
     this.gunsmithUI.onToast = (text, kind) => {
       // Lightweight inline toast inside gunsmith or HUD toast
       this.hud.pushToast(text, kind);
-      this.showTopToast(text);
+      this.showTopToast(text, kind);
     };
 
     this.scoreboardUI.onResume = () => this.resumeFromPause();
@@ -268,13 +278,23 @@ class WarZoneApp {
 
   // Floating lightweight toast visible above all overlays (gunsmith etc.)
   private topToastEl: HTMLDivElement | null = null;
-  private showTopToast(text: string): void {
+  private showTopToast(text: string, kind: 'info' | 'warn' | 'good' = 'info'): void {
     if (!this.topToastEl) {
       this.topToastEl = document.createElement('div');
-      this.topToastEl.style.cssText = 'position:fixed;top:68px;left:50%;transform:translateX(-50%);z-index:120;background:rgba(16,26,38,0.95);border:1px solid rgba(245,158,11,0.45);color:#f8fafc;padding:8px 16px;border-radius:4px;font-size:13px;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,0.4);transition:opacity 0.25s;opacity:0';
+      this.topToastEl.className = 'app-top-toast';
       document.body.appendChild(this.topToastEl);
     }
+    this.topToastEl.dataset.kind = kind;
     this.topToastEl.textContent = text;
+    const vp = this.gunsmithUI.isOpen ? document.querySelector('#gs-viewport') : null;
+    if (vp) {
+      const r = vp.getBoundingClientRect();
+      this.topToastEl.style.top = `${Math.round(r.top + 44)}px`;
+      this.topToastEl.style.left = `${Math.round(r.left + r.width * 0.65)}px`;
+    } else {
+      this.topToastEl.style.top = '68px';
+      this.topToastEl.style.left = '50%';
+    }
     this.topToastEl.style.opacity = '1';
     window.clearTimeout((this.topToastEl as any)._t);
     (this.topToastEl as any)._t = window.setTimeout(() => {
@@ -348,8 +368,25 @@ class WarZoneApp {
       this.deploymentUI.close();
       this.scoreboardUI.hide();
       this.hud.hide();
-      this.endScreenUI.show(s, winner, reason);
+      const summary = this.settleSessionMerit(s, winner);
+      this.endScreenUI.show(s, winner, reason, summary);
     };
+  }
+
+  private meritSettledSessions = new WeakSet<BattleSession>();
+  private sessionBestStreak = new WeakMap<BattleSession, number>();
+
+  private settleSessionMerit(s: BattleSession | null, winner: number): MeritMatchSummary | null {
+    if (!s || s.rangeMode || s.isMenuPreview || this.meritSettledSessions.has(s)) return null;
+    this.meritSettledSessions.add(s);
+    const p = s.player;
+    const bestStreak = Math.max(this.sessionBestStreak.get(s) ?? 0, p.streak);
+    const meaningful = p.score >= 100 || p.kills > 0 || p.captures > 0;
+    return awardMeritForMatch({
+      isPlayerMatch: true, score: p.score, kills: p.kills, deaths: p.deaths, assists: p.assists,
+      captures: p.captures, vehicleKills: p.vehicleKills, bestStreak, winner, playerTeam: p.team,
+      modeId: s.mode?.modeId ?? 'conquest', meaningful,
+    });
   }
 
   openDeploymentScreen(): void {
@@ -437,6 +474,9 @@ class WarZoneApp {
 
   private disposeSession(): void {
     if (this.session) {
+      // Settle partial merit for abandoned matches (guarded by WeakSet against double-settlement).
+      const lossTeam = this.session.player.team === 0 ? 1 : 0;
+      this.settleSessionMerit(this.session, lossTeam);
       this.session.dispose();
       this.session = null;
     }
@@ -507,6 +547,7 @@ class WarZoneApp {
           this.openDeploymentScreen();
         } else {
           s.update(dt, this.input, !this.scoreboardUI.isOpen || this.scoreboardUI['mode'] === 'scoreboard');
+          if (s.player.streak > (this.sessionBestStreak.get(s) ?? 0)) this.sessionBestStreak.set(s, s.player.streak);
           this.hud.update(dt, s, this.input.isPointerActive(), this.scoreboardUI.isOpen);
           this.scoreboardUI.updateLive(s);
         }
@@ -578,6 +619,7 @@ class WarZoneApp {
       returnToMainMenu: () => this.returnToMainMenu(),
       setDebugLock: (v: boolean) => { this.input.debugLock = v; },
       simulateMouseLook: (dx: number, dy: number) => { this.input.deltaX += dx; this.input.deltaY += dy; },
+      getMerit: () => getMeritProfile(),
     };
   }
 }
