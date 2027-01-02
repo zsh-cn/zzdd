@@ -432,7 +432,8 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
   }
 
   private spawnVehicles(): void {
-    if (this.rangeMode) return;
+    // TDM (团竞/全面冲突) is pure infantry gunplay: no vehicles of any kind are spawned.
+    if (this.rangeMode || this.options.modeId === 'tdm') return;
     let vid = 500;
     const isBreakthrough = this.options.modeId === 'breakthrough' && !this.isMenuPreview;
     const atk: TeamId = this.options.attackerTeam ?? 0;

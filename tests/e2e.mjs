@@ -35,7 +35,7 @@ const startedAt = Date.now();
 const browser = await chromium.launch({
   channel: 'msedge',
   headless: true,
-  args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-audio-output'],
 });
 const page = await browser.newPage({ viewport: { width: 960, height: 640 } });
 const pageErrors = [], consoleErrors = [];
@@ -52,7 +52,7 @@ try {
   const audio = await page.evaluate(async () => {
     const a = window.__WZ.audio;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const waitRunning = async (ctx) => { for (let i = 0; i < 40 && ctx.state !== 'running'; i++) await sleep(20); return ctx.state === 'running'; };
+    const waitRunning = async (ctx) => { const end = performance.now() + 3000; while (ctx.state !== 'running' && performance.now() < end) await sleep(20); return ctx.state === 'running'; };
     a.unlock();
     for (let i = 0; i < 40 && (!a.ctx || a.ctx.state !== 'running'); i++) await sleep(20);
     const ctx1 = a.ctx;
@@ -210,47 +210,30 @@ try {
     check(`团竞 ${r.mapId}：真实部署与空降落地后仍在区域内且越界计时清零`, r.timerCleared && r.dropFinishedInside, `deploys=${r.deployChecks}`);
   }
 
-  // ── 3. AI ground armor drives to the frontline, stays in TDM combat zone, and escapes walls ──
-  const tdmArmor = await page.evaluate(() => {
-    window.__WZ.startMatch({ modeId: 'tdm', mapId: 'city', playerTeam: 0, attackerSideIsPlayer: true });
-    const s = window.__WZ.getSession();
-    s.paused = true; s.player.alive = false;
-    for (const b of s.bots) { if (b.vehicle) continue; b.alive = false; b.respawnCooldown = 999; }
-    for (const v of s.vehicles) if (!v.aiPatrol || v.isAircraft || v.isStatic) { v.aiPatrol = false; v.playerControlled = true; }
-    const vs = s.vehicles.filter((v) => v.aiPatrol && !v.isAircraft && !v.isStatic);
-    const b = s.map.tdmBounds;
-    const inZone = (v) => v.pos.x >= b.minX && v.pos.x <= b.maxX && v.pos.z >= b.minZ && v.pos.z <= b.maxZ;
-    const firstInside = vs.map(() => -1);
-    const maxPadDist = vs.map(() => 0);
-    const samples = vs.map(() => []);
-    let goalOutsideCount = 0;
-    for (let i = 1; i <= 220; i++) {
-      const dt = 0.1;
-      s.now += dt;
-      for (const v of vs) { v.tickTimers(dt); if (v.driver) { v.driver.alive = true; v.driver.vehicle = v; } s.updateAIVehicle(v, dt); }
-      s.updateVehicleRamming(dt);
-      if (i % 25 === 0) {
-        vs.forEach((v, k) => samples[k].push({ x: v.pos.x, z: v.pos.z, dGoal: Math.hypot(v.aiGoal.x - v.pos.x, v.aiGoal.z - v.pos.z) }));
-      }
-      vs.forEach((v, k) => {
-        if (firstInside[k] < 0 && inZone(v)) firstInside[k] = i * dt;
-        maxPadDist[k] = Math.max(maxPadDist[k], Math.hypot(v.pos.x - v.pad.x, v.pos.z - v.pad.z));
-        if (!(v.aiGoal.x >= b.minX && v.aiGoal.x <= b.maxX && v.aiGoal.z >= b.minZ && v.aiGoal.z <= b.maxZ)) goalOutsideCount++;
+  // ── 3. TDM is pure infantry gunplay: zero vehicles of any kind (and none appear mid-match) ──
+  const tdmVehicles = await page.evaluate(() => {
+    const out = [];
+    for (const mapId of ['city', 'desert', 'snow']) {
+      window.__WZ.startMatch({ modeId: 'tdm', mapId, playerTeam: 0, attackerSideIsPlayer: true });
+      const s = window.__WZ.getSession();
+      const snapshot = () => ({
+        total: s.vehicles.length,
+        anyDriver: s.vehicles.some((v) => v.driver),
       });
-    }
-    const endInZone = vs.filter(inZone).length;
-    const maxStuckStreak = samples.map((arr) => {
-      let cur = 0, best = 0;
-      for (let i = 1; i < arr.length; i++) {
-        const d = Math.hypot(arr[i].x - arr[i - 1].x, arr[i].z - arr[i - 1].z);
-        if (d < 2.5 && arr[i].dGoal > 35) { cur++; best = Math.max(best, cur); } else cur = 0;
+      const initial = snapshot();
+      for (let i = 0; i < 600; i++) {
+        s.now += 0.05; s.fx.update(0.05, s.camera); s.updateWorldSimulation(0.05);
       }
-      return best;
-    });
-    return { count: vs.length, firstInside, maxPadDist: maxPadDist.map((v) => Math.round(v)), endInZone, goalOutsideCount, maxStuckStreak };
+      out.push({ mapId, initial, after30s: snapshot() });
+    }
+    return out;
   });
-  check('团竞 AI 地面载具 20s 内全部从后方驶入作战区域且不再退回区外', tdmArmor.count >= 4 && tdmArmor.firstInside.every((t) => t >= 0 && t <= 20) && tdmArmor.endInZone === tdmArmor.count, JSON.stringify(tdmArmor));
-  check('团竞 AI 载具持续巡战不卡死、目标点全部在交战区内', tdmArmor.goalOutsideCount === 0 && tdmArmor.maxStuckStreak.every((n) => n < 3) && tdmArmor.maxPadDist.every((d) => d > 140), JSON.stringify(tdmArmor));
+  check('团竞模式完全不生成载具（纯步战枪法对决，初始 0 载具）',
+    tdmVehicles.every((r) => r.initial.total === 0 && !r.initial.anyDriver),
+    JSON.stringify(tdmVehicles.map((r) => ({ mapId: r.mapId, initial: r.initial }))));
+  check('团竞模拟 30s 战斗后依然无任何载具生成',
+    tdmVehicles.every((r) => r.after30s.total === 0 && !r.after30s.anyDriver),
+    JSON.stringify(tdmVehicles.map((r) => ({ mapId: r.mapId, after30s: r.after30s }))));
 
   const conquestArmor = await page.evaluate(() => {
     window.__WZ.startMatch({ modeId: 'conquest', mapId: 'city', playerTeam: 0, classId: 'assault' });
