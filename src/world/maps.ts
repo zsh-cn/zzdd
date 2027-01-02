@@ -809,8 +809,9 @@ function makeFullVehiclePads(mbtX: number, ifvX: number): VehiclePad[] {
     // Player-reserved parked ground vehicles: 1 MBT + 1 IFV
     out.push({ team: t, type: 'mbt', x: mbtX + 74, z: z1, yaw, aiPatrol: false }); // 46 (or 42)
     out.push({ team: t, type: 'ifv', x: mbtX - 18, z: z1, yaw, aiPatrol: false }); // -46 (or -50)
-    // Player-reserved self-propelled AA parked near base
+    // Self-propelled AA: 1 player-reserved parked SPAA + 1 AI-patrol SPAA per team
     out.push({ team: t, type: 'aa', x: ifvX + 34, z: z0, yaw, aiPatrol: false }); // 62 (or 66)
+    out.push({ team: t, type: 'aa', x: ifvX + 50, z: z0, yaw, aiPatrol: true }); // 78 (or 82)
     // Player helipad (-64, parked for player), AI patrol helicopter (-92, AI pilot flies out)
     out.push({ team: t, type: 'heli', x: -64, z: north ? -276 : 276, yaw, aiPatrol: false });
     out.push({ team: t, type: 'heli', x: -92, z: north ? -276 : 276, yaw, aiPatrol: true });
@@ -818,10 +819,10 @@ function makeFullVehiclePads(mbtX: number, ifvX: number): VehiclePad[] {
   return out;
 }
 
-// Two fixed AA emplacements per side (north base approach + northern mid-flank, mirrored south)
+// One fixed AA emplacement per side (north base approach, mirrored south)
 const AA_SPOTS_DEFAULT = [
-  { x: 16, z: -258 }, { x: -74, z: -246 },
-  { x: -16, z: 258 }, { x: 74, z: 246 },
+  { x: 16, z: -258 },
+  { x: -16, z: 258 },
 ];
 
 export function buildCityMap(): WorldMapData {

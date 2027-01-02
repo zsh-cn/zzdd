@@ -99,6 +99,45 @@ try {
   check('音频挂起恢复期间开枪不丢音效且自动恢复播放', audio.wasSuspended && audio.nodesScheduledDuringResume > 0 && audio.resumedAfterShot, `scheduled=${audio.nodesScheduledDuringResume}`);
   check('AudioContext 关闭后自动重建、冷却时间戳重置且新上下文正常发声', audio.closedRebuilt && audio.newNodes > 0 && Math.abs(audio.recoveredVolume - 0.62) < 0.02, JSON.stringify({ rebuilt: audio.closedRebuilt, newNodes: audio.newNodes }));
 
+  const audioLoad = await page.evaluate(async () => {
+    const a = window.__WZ.audio, ctx = a.ctx;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    a.unlock();
+    for (let i = 0; i < 40 && ctx.state !== 'running'; i++) await sleep(20);
+    const V3 = a.listenerPos.constructor;
+    let sourcesCreated = 0, disconnectCalls = 0;
+    const origBS = ctx.createBufferSource.bind(ctx), origOsc = ctx.createOscillator.bind(ctx);
+    ctx.createBufferSource = (...args) => { sourcesCreated++; return origBS(...args); };
+    ctx.createOscillator = (...args) => { sourcesCreated++; return origOsc(...args); };
+    const origDisc = AudioNode.prototype.disconnect;
+    AudioNode.prototype.disconnect = function (...args) { disconnectCalls++; return origDisc.apply(this, args); };
+    try {
+      // Far sounds (>130m, with propagation delay) have their own capped pool.
+      for (let i = 0; i < 80; i++) a.playGunshot('SR', false, new V3(260, 0, 0), false);
+      const afterFar = a.getVoiceStats();
+      // Saturate near remote pool with gunshots and explosions.
+      for (let i = 0; i < 120; i++) a.playGunshot('AR', false, new V3(25, 0, 0), false);
+      for (let i = 0; i < 12; i++) a.playExplosion(new V3(60, 0, 0), 1);
+      const saturated = a.getVoiceStats();
+      // Local player gunshots must never be starved by battlefield voices (4 layers each).
+      const beforeLocal = sourcesCreated;
+      for (let i = 0; i < 4; i++) a.playGunshot('AR', false, undefined, true);
+      const localSources = sourcesCreated - beforeLocal;
+      const localPeak = a.getVoiceStats().local;
+      // After fire stops, every voice and its routed nodes are released/disconnected.
+      let clean = a.getVoiceStats();
+      for (let i = 0; i < 90 && clean.active > 0; i++) { await sleep(40); clean = a.getVoiceStats(); }
+      return { afterFar, saturated, localSources, localPeak, clean, disconnectCalls, sourcesCreated };
+    } finally {
+      ctx.createBufferSource = origBS; ctx.createOscillator = origOsc;
+      AudioNode.prototype.disconnect = origDisc;
+    }
+  });
+  check('战场高并发音源受分层配额限制（远声池不挤占近声池）',
+    audioLoad.afterFar.far <= 10 && audioLoad.saturated.far <= 10 && audioLoad.saturated.near <= 22 && (audioLoad.saturated.near + audioLoad.saturated.far) <= 32, JSON.stringify(audioLoad.saturated));
+  check('战场音源饱和时本地玩家枪声全部声层完整生成不被挤掉', audioLoad.localSources === 20 && audioLoad.localPeak >= 20, `localSources=${audioLoad.localSources}`);
+  check('音源结束后全部断开并释放并发名额（无节点累积泄漏）', audioLoad.clean.active === 0 && audioLoad.clean.local === 0 && audioLoad.clean.near === 0 && audioLoad.clean.far === 0 && audioLoad.disconnectCalls > 0, JSON.stringify({ clean: audioLoad.clean, disconnects: audioLoad.disconnectCalls }));
+
   // ── 2. TDM spawns: every player/bot/squad/deployed spawn inside tdmBounds on all 3 maps ──
   const tdmSpawnResults = [];
   for (const mapId of ['city', 'desert', 'snow']) {
