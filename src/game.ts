@@ -19,6 +19,7 @@ import type { ATMine } from './entities/fortification';
 import { TargetManager } from './entities/target';
 import type { RangeTarget } from './entities/target';
 import { Vehicle } from './vehicles/vehicle';
+import { VehicleNavGrid } from './vehicles/vehicleNav';
 import { BotBrainSystem } from './ai/botBrain';
 import type { BotWorldContext } from './ai/botBrain';
 import { GameMode } from './modes/baseMode';
@@ -690,6 +691,7 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     const teamArg = p.team;
     void teamArg;
     p.spawnAt(sp.x, sp.y, sp.z, sp.yaw, this.now);
+    this.outOfBoundsTimer = 0;
     // For Breakthrough when player is team 0 vs attacker side handled inside mode.getSpawnPosition
     p.alive = true;
     this.camYaw = p.yaw;
@@ -736,6 +738,13 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       }
     }
     sp = this.spreadBotSpawn(sp, bot.team);
+    if (this.mode.modeId === 'tdm') {
+      const b = this.map.tdmBounds;
+      const inside = sp.x >= b.minX + 3 && sp.x <= b.maxX - 3 && sp.z >= b.minZ + 3 && sp.z <= b.maxZ - 3;
+      const y = this.map.heightAt(sp.x, sp.z);
+      const clear = !this.map.collision.isPointInsideSolid(sp.x, y + 0.9, sp.z) && !this.map.collision.isPointInsideSolid(sp.x, y + 1.8, sp.z);
+      if (!inside || !clear) sp = this.mode.getBotSpawnPosition(bot.team, initial);
+    }
     bot.spawnAt(sp.x, sp.y, sp.z, sp.yaw, this.now);
     if (!initial) bot.deployProtectUntil = this.now + 1.0;
     if (bot.mesh) {
@@ -753,8 +762,12 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       const angle = (i % 12) * (Math.PI * 2 / 12) + ring * 0.17;
       const x = sp.x + Math.cos(angle) * ring;
       const z = sp.z + Math.sin(angle) * ring;
+      if (this.mode?.modeId === 'tdm') {
+        const b = this.map.tdmBounds;
+        if (x < b.minX + 5 || x > b.maxX - 5 || z < b.minZ + 5 || z > b.maxZ - 5) continue;
+      }
       const y = this.map.heightAt(x, z);
-      if (this.map.collision.isPointInsideSolid(x, y + 1, z) || this.map.collision.isPointInsideSolid(x, y + 1.8, z)) continue;
+      if (this.map.collision.isPointInsideSolid(x, y + 0.9, z) || this.map.collision.isPointInsideSolid(x, y + 1.8, z)) continue;
       let nearestAlly = Infinity;
       for (const s of this.soldiers) {
         if (!s.alive || s.isPlayer || s.team !== team || s.vehicle) continue;
@@ -3589,15 +3602,204 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
     return false;
   }
 
+  private resolveVehicleStaticPenetration(veh: Vehicle): void {
+    if (veh.isStatic) return;
+    const col = this.map.collision;
+    const sinY = Math.sin(veh.yaw), cosY = Math.cos(veh.yaw);
+    const localPts = [-2.3, 0, 2.3];
+    for (let pass = 0; pass < 2; pass++) {
+      let cx = 0, cz = 0;
+      for (const lz of localPts) {
+        const pt = { x: veh.pos.x + lz * sinY, z: veh.pos.z + lz * cosY };
+        col.pushCircleOut(pt, veh.pos.y, 2.4, 1.95);
+        cx += pt.x - lz * sinY;
+        cz += pt.z - lz * cosY;
+      }
+      veh.pos.x = cx / 3;
+      veh.pos.z = cz / 3;
+    }
+  }
+
+  private vehicleNavGrid: VehicleNavGrid | null = null;
+  private vehicleNav(): VehicleNavGrid {
+    if (!this.vehicleNavGrid) this.vehicleNavGrid = new VehicleNavGrid(this.map.collision);
+    return this.vehicleNavGrid;
+  }
+
+  private vehicleHullFits(x: number, z: number, yaw: number): boolean {
+    const col = this.map.collision;
+    const lim = col.boundsHalfSize - 7;
+    if (Math.abs(x) > lim || Math.abs(z) > lim) return false;
+    const sinY = Math.sin(yaw), cosY = Math.cos(yaw);
+    const groundY = col.terrainHeight(x, z);
+    for (const lz of [-2.3, 0, 2.3]) {
+      const pt = { x: x + lz * sinY, z: z + lz * cosY };
+      if (col.pushCircleOut(pt, groundY, 2.4, 1.95)) return false;
+    }
+    return true;
+  }
+
+  /** Fast three-ray corridor check (hull width) for per-frame lookahead and direct-goal checks. */
+  private vehicleRouteClear(ax: number, az: number, bx: number, bz: number): boolean {
+    const col = this.map.collision;
+    const dist = Math.hypot(bx - ax, bz - az);
+    if (dist < 0.5) return true;
+    const dx = (bx - ax) / dist, dz = (bz - az) / dist;
+    const px = -dz, pz = dx;
+    const y = col.terrainHeight(ax, az) + 1.15;
+    for (const off of [-2.1, 0, 2.1]) {
+      const ox = ax + px * off, oz = az + pz * off;
+      const hit = col.raycast(ox, y, oz, dx, 0, dz, dist + 0.5);
+      if (hit && hit.dist < dist - 0.5) return false;
+    }
+    return true;
+  }
+
+  private findVehicleGoalSlot(veh: Vehicle, gx: number, gz: number, pointRadius: number, inTdm: boolean): { x: number; z: number } {
+    const ring = Math.min(11, pointRadius * 0.45);
+    const b = this.map.tdmBounds;
+    const baseAng = (veh.id * 2.39996) % (Math.PI * 2);
+    let best = { x: gx, z: gz };
+    let bestScore = Infinity;
+    for (let k = 0; k < 8; k++) {
+      const ang = baseAng + k * (Math.PI * 2 / 8);
+      const r = k === 7 ? ring * 0.35 : ring;
+      let x = gx + Math.cos(ang) * r, z = gz + Math.sin(ang) * r;
+      if (inTdm) {
+        x = clamp(x, b.minX + 18, b.maxX - 18);
+        z = clamp(z, b.minZ + 18, b.maxZ - 18);
+      }
+      const yaw = Math.atan2(-(x - veh.pos.x), -(z - veh.pos.z));
+      let score = Math.hypot(x - veh.pos.x, z - veh.pos.z) * 0.35 + k * 1.5;
+      if (!this.vehicleHullFits(x, z, yaw)) score += 120;
+      for (const ov of this.vehicles) {
+        if (ov === veh || !ov.alive || ov.isAircraft || ov.isStatic) continue;
+        const d = Math.hypot(ov.pos.x - x, ov.pos.z - z);
+        if (d < 11) score += (11 - d) * 14;
+      }
+      if (score < bestScore) { bestScore = score; best = { x, z }; }
+    }
+    if (!this.vehicleHullFits(best.x, best.z, Math.atan2(-(best.x - veh.pos.x), -(best.z - veh.pos.z)))) {
+      const navPoint = this.vehicleNav().nearestOpenPoint(gx, gz);
+      if (!inTdm || (navPoint.x >= b.minX + 14 && navPoint.x <= b.maxX - 14 && navPoint.z >= b.minZ + 14 && navPoint.z <= b.maxZ - 14)) {
+        return navPoint;
+      }
+    }
+    return best;
+  }
+
+  private pickTDMArmorGoal(veh: Vehicle): { x: number; z: number; key: string } {
+    const b = this.map.tdmBounds;
+    const layout = [[0.5, 0.5], [0.32, 0.32], [0.68, 0.32], [0.32, 0.68], [0.68, 0.68], [0.5, 0.25], [0.5, 0.75]];
+    const enemyInf = this.soldiers.filter((s) => s.alive && !s.vehicle && s.team !== veh.team);
+    const enemyArmor = this.vehicles.filter((v) => v.alive && v.team !== veh.team && !v.isAircraft);
+    let best = { x: (b.minX + b.maxX) * 0.5, z: (b.minZ + b.maxZ) * 0.5, key: 'tdm_0' };
+    let bestScore = Infinity;
+    for (let i = 0; i < layout.length; i++) {
+      const x = b.minX + (b.maxX - b.minX) * layout[i][0];
+      const z = b.minZ + (b.maxZ - b.minZ) * layout[i][1];
+      const key = `tdm_${i}`;
+      const d = Math.hypot(x - veh.pos.x, z - veh.pos.z);
+      let enemies = 0;
+      for (const s of enemyInf) if (Math.hypot(s.pos.x - x, s.pos.z - z) < 68) enemies++;
+      for (const v of enemyArmor) if (Math.hypot(v.pos.x - x, v.pos.z - z) < 90) enemies += 2;
+      let armorCrowd = 0;
+      for (const o of this.vehicles) {
+        if (o === veh || !o.alive || o.isAircraft || o.isStatic || !o.driver || o.driver.isPlayer || !o.aiGoalKey) continue;
+        if (Math.hypot(o.aiGoal.x - x, o.aiGoal.z - z) < 28) armorCrowd++;
+      }
+      const hash = Math.abs(Math.sin(veh.id * 12.9898 + i * 78.233 + Math.floor(this.now / 14)) * 43758.5453) % 1;
+      const score = d * 0.65 - Math.min(110, enemies * 9) + armorCrowd * 48 + (key === veh.aiGoalKey ? 165 : 0) + hash * 22;
+      if (score < bestScore) { bestScore = score; best = { x, z, key }; }
+    }
+    const slot = this.findVehicleGoalSlot(veh, best.x, best.z, 16, true);
+    return { x: slot.x, z: slot.z, key: best.key };
+  }
+
+  private triggerVehicleRecovery(
+    veh: Vehicle, leftClear: number, rightClear: number,
+    rayClear: (offset: number, maxDist?: number) => number,
+  ): void {
+    veh.aiRecoveryCount++;
+    veh.aiLastRecoveryTime = this.now;
+    const side = leftClear > rightClear + 1.5 ? 1 : rightClear > leftClear + 1.5 ? -1 : -veh.aiEscapeSteer;
+    veh.aiEscapeSteer = side || 1;
+    veh.aiDetourDir = side || 1;
+    const rearClear = rayClear(Math.PI, 10);
+    if (rearClear >= 4.2) {
+      veh.aiReverseTimer = veh.type === 'mbt' ? 1.65 : 1.4;
+      veh.aiPivotTimer = 0;
+    } else {
+      veh.aiReverseTimer = 0;
+      veh.aiPivotTimer = 1.5;
+    }
+    veh.aiDetourTimer = 3.5;
+    veh.aiStuckTimer = 0;
+    veh.aiRepathTimer = Math.min(veh.aiRepathTimer, 1.6);
+  }
+
+  /** Last-resort recovery for vehicles trapped in geometry pockets after repeated reverse/detour cycles fail. */
+  private recoverVehicleFromTrap(veh: Vehicle, goalX: number, goalZ: number): void {
+    const curDist = Math.hypot(goalX - veh.pos.x, goalZ - veh.pos.z);
+    const candidates: { x: number; z: number; score: number }[] = [];
+    const consider = (x: number, z: number, fromPath: boolean) => {
+      if (this.mode?.modeId === 'tdm') {
+        const b = this.map.tdmBounds;
+        if (x < b.minX + 6 || x > b.maxX - 6 || z < b.minZ + 6 || z > b.maxZ - 6) return;
+      }
+      const dGoal = Math.hypot(goalX - x, goalZ - z);
+      if (dGoal > curDist - 8 && curDist > 30) return;
+      const yaw = Math.atan2(-(goalX - x), -(goalZ - z));
+      if (!this.vehicleHullFits(x, z, yaw)) return;
+      for (const ov of this.vehicles) {
+        if (ov !== veh && ov.alive && !ov.isAircraft && Math.hypot(ov.pos.x - x, ov.pos.z - z) < 7.5) return;
+      }
+      const jump = Math.hypot(x - veh.pos.x, z - veh.pos.z);
+      const linked = fromPath || this.vehicleRouteClear(veh.pos.x, veh.pos.z, x, z);
+      candidates.push({ x, z, score: dGoal + (linked ? 0 : 45) + jump * 0.15 });
+    };
+
+    for (const p of veh.aiPath) consider(p.x, p.z, true);
+    const baseAng = Math.atan2(goalX - veh.pos.x, goalZ - veh.pos.z);
+    for (const r of [18, 28, 40, 54]) {
+      for (const off of [0, -0.35, 0.35, -0.75, 0.75, -1.25, 1.25]) {
+        const a = baseAng + off;
+        consider(veh.pos.x + Math.sin(a) * r, veh.pos.z + Math.cos(a) * r, false);
+      }
+    }
+    for (const n of this.vehicleNav().nearbyOpenPoints(veh.pos.x, veh.pos.z, 65)) consider(n.x, n.z, true);
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => a.score - b.score);
+    const pick = candidates[0];
+    veh.pos.set(pick.x, this.map.heightAt(pick.x, pick.z), pick.z);
+    veh.yaw = Math.atan2(-(goalX - pick.x), -(goalZ - pick.z));
+    veh.turretYaw = veh.yaw;
+    veh.speed = 0;
+    veh.vel3D.set(0, 0, 0);
+    veh.aiReverseTimer = 0;
+    veh.aiPivotTimer = 0;
+    veh.aiDetourTimer = 1.2;
+    veh.aiStuckTimer = 0;
+    veh.aiStuckTimeNoProgress = 0;
+    veh.aiProgressTimer = 0;
+    veh.aiProgressAnchorX = veh.pos.x;
+    veh.aiProgressAnchorZ = veh.pos.z;
+    veh.aiRecoveryCount = 0;
+    veh.aiLastRecoveryTime = this.now;
+    veh.aiPath = [];
+    veh.aiPathIndex = 0;
+    veh.aiRepathTimer = 0;
+  }
+
   private updateAIVehicle(veh: Vehicle, dt: number): void {
     const mode = this.mode;
     if (!mode) return;
 
-    // Re-crew parked respawned patrol vehicle if an enemy team bot nearby & originally AI vehicle (skip; keep parked vehicles for player!)
     if (!veh.driver || veh.driver.isPlayer || !veh.driver.alive || veh.driver.vehicle !== veh) {
       if (veh.driver && (!veh.driver.alive || (!veh.driver.isPlayer && veh.driver.vehicle !== veh))) veh.driver = null;
       return;
     }
+    veh.driver.pos.copy(veh.pos);
 
     // AI gunner always uses the main gun (a player boarding then exiting may leave weaponMode on coax).
     veh.weaponMode = 0;
@@ -3611,193 +3813,310 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
       return;
     }
 
-    // Pick frontline objective: prioritize enemy/neutral points and contested friendly points so AI armor actively
-    // supports the frontline instead of parking 46m away on an already-secure flag.
-    const points = mode.points.filter((p: any) => !p.locked);
-    let goalX = veh.pos.x, goalZ = veh.pos.z, hasGoal = false;
-    let goalKey = '';
-    let goalRadius = 17;
-    if (points.length > 0) {
-      let best: any = points[0];
-      let bestScore = Infinity;
-      for (const ps of points) {
-        const d = Math.hypot(ps.def.x - veh.pos.x, ps.def.z - veh.pos.z);
-        let sc = d;
-        if (ps.owner !== veh.team) sc -= 85;
-        if (ps.contested) sc -= 55;
-        else if (ps.owner === veh.team && ps.capAmount < 95) sc -= 30;
-        // Spread multiple AI tanks across different frontline points instead of all stacking one flag
-        const othersOnSame = this.vehicles.filter((o) => o !== veh && o.alive && o.driver && !o.driver.isPlayer && o.type !== 'aa_gun' && Math.hypot(o.aiGoal.x - ps.def.x, o.aiGoal.z - ps.def.z) < 20).length;
-        sc += othersOnSame * 28;
-        if (ps.def.id === veh.aiGoalKey) sc -= 38; // hysteresis prevents dithering between two nearby flags
-        if (sc < bestScore) { bestScore = sc; best = ps; }
-      }
-      goalKey = best.def.id;
-      goalRadius = best.def.radius ?? 17;
-      // Aim for a dispersed slot inside the capture circle (radius ~10m around center) rather than on top of the flagpole
-      const slotAng = ((veh.id % 7) / 7) * Math.PI * 2;
-      goalX = best.def.x + Math.cos(slotAng) * Math.min(10, goalRadius * 0.6);
-      goalZ = best.def.z + Math.sin(slotAng) * Math.min(10, goalRadius * 0.6);
-      hasGoal = true;
-    }
-    // If every point is owned & quiet (or TDM without points), push toward nearest visible-front contact to keep supporting
-    if (hasGoal && this.vehicles.length > 0) {
-      veh.aiGoalReevalTimer -= dt;
-      if (veh.aiGoalReevalTimer <= 0) {
-        veh.aiGoalReevalTimer = 4;
-        const distGoalOld = Math.hypot(goalX - veh.aiGoal.x, goalZ - veh.aiGoal.z);
-        if (distGoalOld > 55 && veh.aiGoalKey && goalKey !== veh.aiGoalKey) {
-          // keep current drive target until close so tanks don't reverse halfway across the map
-          goalX = veh.aiGoal.x; goalZ = veh.aiGoal.z; goalKey = veh.aiGoalKey;
-        }
-      }
-      if (veh.aiGoalKey === '' || goalKey !== veh.aiGoalKey) veh.aiRepathTimer = 0;
-      veh.aiGoalKey = goalKey;
-    }
-    veh.aiGoal.set(goalX, veh.pos.y, goalZ);
-
     const col = this.map.collision;
-    // Positive angle offset = left side of hull (yaw increases counter-clockwise).
+    const isTDM = mode.modeId === 'tdm';
+    veh.aiGoalReevalTimer -= dt;
+    veh.aiGoalAge += dt;
+
+    // Pick a genuine frontline/combat objective. Using the mode's objective selector avoids
+    // secure friendly rear flags beating active enemy/contested flags. TDM has no flags, so it
+    // patrols active combat hotspots inside tdmBounds and advances to a new one on arrival.
+    if (isTDM) {
+      const distPrev = Math.hypot(veh.aiGoal.x - veh.pos.x, veh.aiGoal.z - veh.pos.z);
+      if (!veh.aiGoalKey || veh.aiGoalReevalTimer <= 0 || distPrev < 16) {
+        const next = this.pickTDMArmorGoal(veh);
+        veh.aiGoalKey = next.key;
+        veh.aiGoal.set(next.x, veh.pos.y, next.z);
+        veh.aiGoalReevalTimer = 14 + (veh.id % 5);
+        veh.aiGoalAge = 0;
+        veh.aiGoalCheckTimer = 0;
+        veh.aiGoalStartDist = Math.hypot(next.x - veh.pos.x, next.z - veh.pos.z);
+        veh.aiNoGoalCycles = 0;
+        veh.aiPath = [];
+        veh.aiPathIndex = 0;
+        veh.aiRepathTimer = 0;
+      }
+    } else if (!veh.aiGoalKey || veh.aiGoalReevalTimer <= 0) {
+      const obj = mode.getBotObjective(veh.driver);
+      const ps = mode.points.find((p: any) => p.def.id === obj.pointId);
+      const key = obj.pointId || (ps ? ps.def.id : 'front');
+      const gy = this.map.heightAt(veh.aiGoal.x, veh.aiGoal.z);
+      const slotBlocked = col.isPointInsideSolid(veh.aiGoal.x, gy + 1.1, veh.aiGoal.z);
+      if (key !== veh.aiGoalKey || slotBlocked) {
+        const slot = this.findVehicleGoalSlot(veh, obj.x, obj.z, ps?.def.radius ?? 18, false);
+        veh.aiGoal.set(slot.x, veh.pos.y, slot.z);
+        veh.aiGoalAge = 0;
+        veh.aiGoalCheckTimer = 0;
+        veh.aiGoalStartDist = Math.hypot(slot.x - veh.pos.x, slot.z - veh.pos.z);
+        veh.aiNoGoalCycles = 0;
+        veh.aiPath = [];
+        veh.aiPathIndex = 0;
+        veh.aiRepathTimer = 0;
+      }
+      veh.aiGoalKey = key;
+      veh.aiGoalReevalTimer = 2.5;
+    }
+
+    const goalX = veh.aiGoal.x, goalZ = veh.aiGoal.z;
+    veh.aiGoal.y = veh.pos.y;
+    const arriveDist = isTDM ? 15 : 9;
+    const distToGoal = Math.hypot(goalX - veh.pos.x, goalZ - veh.pos.z);
+    const shouldMove = distToGoal > arriveDist;
+
+    // Ray helpers (angles are relative to hull yaw).
     const rayClear = (angleOffset: number, maxDist = 20): number => {
       const a = veh.yaw + angleOffset;
       const dx = -Math.sin(a), dz = -Math.cos(a);
       const hit = col.raycast(veh.pos.x, veh.pos.y + 1.05, veh.pos.z, dx, 0, dz, maxDist);
       return hit ? hit.dist : maxDist;
     };
+    const corridorClear = (angleOffset: number, maxDist = 22): number => Math.min(
+      rayClear(angleOffset - 0.13, maxDist), rayClear(angleOffset, maxDist), rayClear(angleOffset + 0.13, maxDist),
+    );
+
+    // Route around city blocks with hull-width validation; never append non-fitting infantry-only nodes.
+    veh.aiRepathTimer -= dt;
+    if (shouldMove && (veh.aiRepathTimer <= 0 || veh.aiPath.length === 0)) {
+      let raw: { x: number; z: number }[] = [{ x: goalX, z: goalZ }];
+      try {
+        const found = this.vehicleNav().findPath(veh.pos.x, veh.pos.z, goalX, goalZ);
+        if (found.length > 0) raw = found;
+      } catch { /* fall back to direct */ }
+      // Keep A* order around corners; only merge adjacent near-duplicate points, never skip across a building.
+      const smoothed: { x: number; z: number }[] = [];
+      for (const p of raw) {
+        const prev = smoothed[smoothed.length - 1];
+        if (!prev || Math.hypot(prev.x - p.x, prev.z - p.z) > 3) smoothed.push({ x: p.x, z: p.z });
+      }
+      const last = smoothed[smoothed.length - 1];
+      if (last && Math.hypot(last.x - goalX, last.z - goalZ) > 4 && this.vehicleRouteClear(last.x, last.z, goalX, goalZ)) {
+        smoothed.push({ x: goalX, z: goalZ });
+      }
+      // Drop leading nodes already passed relative to the next segment so a fresh path never U-turns back.
+      let startIdx = 0;
+      while (startIdx < smoothed.length - 1) {
+        const n0 = smoothed[startIdx], n1 = smoothed[startIdx + 1];
+        const sx = n1.x - n0.x, sz = n1.z - n0.z;
+        const lenSq = sx * sx + sz * sz || 1;
+        const along = ((veh.pos.x - n0.x) * sx + (veh.pos.z - n0.z) * sz) / lenSq;
+        const d0 = Math.hypot(n0.x - veh.pos.x, n0.z - veh.pos.z);
+        if (d0 < 11 || (along > 0.35 && along < 1.5)) startIdx++;
+        else break;
+      }
+      veh.aiPath = smoothed;
+      veh.aiPathIndex = startIdx;
+      veh.aiRepathTimer = 6.0 + (veh.id % 3) * 0.4;
+    }
+
+    // Online lookahead drops waypoints passed along the path direction (even at speed); never orbit behind a node.
+    let steerTargetX = goalX, steerTargetZ = goalZ;
+    if (shouldMove && veh.aiPath.length > 0) {
+      if (veh.aiPathIndex >= veh.aiPath.length) veh.aiPathIndex = veh.aiPath.length - 1;
+      let guard = 0;
+      while (veh.aiPathIndex < veh.aiPath.length - 1 && guard++ < 4) {
+        const cur = veh.aiPath[veh.aiPathIndex];
+        const next = veh.aiPath[veh.aiPathIndex + 1];
+        const dCur = Math.hypot(cur.x - veh.pos.x, cur.z - veh.pos.z);
+        const sx = next.x - cur.x, sz = next.z - cur.z;
+        const lenSq = sx * sx + sz * sz || 1;
+        const along = ((veh.pos.x - cur.x) * sx + (veh.pos.z - cur.z) * sz) / lenSq;
+        const segLen = Math.sqrt(lenSq);
+        const lateral = Math.abs((veh.pos.x - cur.x) * sz - (veh.pos.z - cur.z) * sx) / (segLen || 1);
+        if (dCur < 12 || (along > 0.45 && lateral < 15) || this.vehicleRouteClear(veh.pos.x, veh.pos.z, next.x, next.z)) veh.aiPathIndex++;
+        else break;
+      }
+      const cur = veh.aiPath[veh.aiPathIndex];
+      if (Math.hypot(cur.x - veh.pos.x, cur.z - veh.pos.z) > 3 || veh.aiPathIndex < veh.aiPath.length - 1) {
+        steerTargetX = cur.x; steerTargetZ = cur.z;
+      }
+      if (veh.aiPathIndex < veh.aiPath.length - 1 && Math.hypot(cur.x - veh.pos.x, cur.z - veh.pos.z) < 20) {
+        const next = veh.aiPath[veh.aiPathIndex + 1];
+        if (this.vehicleRouteClear(veh.pos.x, veh.pos.z, next.x, next.z)) { steerTargetX = next.x; steerTargetZ = next.z; }
+      }
+    }
+    if (shouldMove && distToGoal < 45 && this.vehicleRouteClear(veh.pos.x, veh.pos.z, goalX, goalZ)) {
+      steerTargetX = goalX; steerTargetZ = goalZ;
+    }
+
+    const effectiveSteerX = Math.hypot(steerTargetX - veh.pos.x, steerTargetZ - veh.pos.z) > 0.5 ? steerTargetX : goalX;
+    const effectiveSteerZ = Math.hypot(steerTargetX - veh.pos.x, steerTargetZ - veh.pos.z) > 0.5 ? steerTargetZ : goalZ;
+    const steerGoalYaw = Math.atan2(-(effectiveSteerX - veh.pos.x), -(effectiveSteerZ - veh.pos.z));
+    const goalDiff = wrapAngle(steerGoalYaw - veh.yaw);
+
+    // Hull-width fan steering around the desired heading, strongly penalizing blocked corridors.
+    const offsets = [0, -0.32, 0.32, -0.68, 0.68, -1.1, 1.1, -1.6, 1.6, -2.3, 2.3];
+    let bestRel = goalDiff, bestScore = -Infinity, bestClr = 22;
+    for (const delta of offsets) {
+      const off = goalDiff + delta;
+      const clr = Math.min(corridorClear(off, 22), 22);
+      // Penalize deviation from the target direction (delta), not deviation from current hull heading —
+      // penalizing current-heading deviation makes a moving tank keep driving away from its target.
+      const sc = clr * 1.25 - Math.abs(delta) * 10 - (clr < 4.8 ? 32 : 0);
+      if (sc > bestScore) { bestScore = sc; bestRel = off; bestClr = clr; }
+    }
+    const dyaw = wrapAngle(bestRel);
+    const absDyaw = Math.abs(dyaw);
+    // Tracked steering: neutral/low-speed pivot for large heading errors prevents high-speed orbit around waypoints.
+    let steerLeft = clamp(dyaw * 3.2, -1, 1);
+    const distToSteerTarget = Math.hypot(steerTargetX - veh.pos.x, steerTargetZ - veh.pos.z);
+    let throttle = bestClr < 4.2 ? 0 : absDyaw > 0.5 ? 0 : absDyaw > 0.3 ? 0.25 : 0.88;
+    if (throttle > 0 && distToSteerTarget < 18 && !(steerTargetX === goalX && steerTargetZ === goalZ)) {
+      throttle = Math.min(throttle, 0.45);
+    }
 
     const leftClear = rayClear(Math.PI / 2, 14);
     const rightClear = rayClear(-Math.PI / 2, 14);
-    const frontClear = rayClear(0, 20);
-    const distToGoal = hasGoal ? Math.hypot(goalX - veh.pos.x, goalZ - veh.pos.z) : 0;
+    const frontClear = corridorClear(0, 20);
+    if (leftClear < 5.5) steerLeft -= (5.5 - leftClear) * 0.26;
+    if (rightClear < 5.5) steerLeft += (5.5 - rightClear) * 0.26;
 
-    // Waypoint path navigation toward the frontline objective so vehicles route around city blocks & container yards
-    // instead of endlessly pressing against a building on a straight line to the flag.
-    veh.aiRepathTimer -= dt;
-    if (hasGoal && (veh.aiRepathTimer <= 0 || veh.aiPath.length === 0) && this.map.waypoints?.findPath) {
-      try {
-        const raw = this.map.waypoints.findPath(veh.pos.x, veh.pos.z, goalX, goalZ, 3200);
-        if (Array.isArray(raw) && raw.length > 0) {
-          veh.aiPath = raw.map((n: any) => ({ x: n.x, z: n.z }));
-          veh.aiPathIndex = 0;
-          veh.aiRepathTimer = 4.2 + (veh.id % 3) * 0.4;
-        }
-      } catch { veh.aiRepathTimer = 5; }
-    }
-
-    // Choose steering target: direct line when corridor is wide & clear, otherwise waypoint lookahead.
-    let steerTargetX = goalX, steerTargetZ = goalZ;
-    if (veh.aiPath.length > 0 && veh.aiPathIndex < veh.aiPath.length) {
-      while (veh.aiPathIndex < veh.aiPath.length - 1
-        && Math.hypot(veh.aiPath[veh.aiPathIndex].x - veh.pos.x, veh.aiPath[veh.aiPathIndex].z - veh.pos.z) < 11) {
-        veh.aiPathIndex++;
-      }
-      const node = veh.aiPath[veh.aiPathIndex];
-      steerTargetX = node.x; steerTargetZ = node.z;
-    }
-    // Corridor clearance check toward direct goal (checks left/right offsets for hull width)
-    if (hasGoal && distToGoal < 60) {
-      const dirX = (goalX - veh.pos.x) / (distToGoal || 1), dirZ = (goalZ - veh.pos.z) / (distToGoal || 1);
-      const checkD = Math.min(32, distToGoal);
-      const h1 = col.raycast(veh.pos.x, veh.pos.y + 1.2, veh.pos.z, dirX, 0, dirZ, checkD);
-      const ox = -dirZ * 2.6, oz = dirX * 2.6;
-      const h2 = col.raycast(veh.pos.x + ox, veh.pos.y + 1.2, veh.pos.z + oz, dirX, 0, dirZ, checkD);
-      const h3 = col.raycast(veh.pos.x - ox, veh.pos.y + 1.2, veh.pos.z - oz, dirX, 0, dirZ, checkD);
-      if (!h1 && !h2 && !h3) { steerTargetX = goalX; steerTargetZ = goalZ; veh.aiPathIndex = veh.aiPath.length; }
-    }
-
-    const goalYaw = Math.atan2(-(steerTargetX - veh.pos.x), -(steerTargetZ - veh.pos.z));
-    const goalDiff = wrapAngle(goalYaw - veh.yaw);
-
-    // Fan-cast around the hull to pick an open heading that still progresses toward the objective.
-    const offsets = [0, -0.3, 0.3, -0.65, 0.65, -1.1, 1.1, -1.6, 1.6];
-    let bestOffset = 0, bestOffsetScore = -Infinity;
-    for (const off of offsets) {
-      const clr = Math.min(rayClear(off, 24), 24);
-      const sc = clr - Math.abs(wrapAngle(goalDiff - off)) * 5.2;
-      if (sc > bestOffsetScore) { bestOffsetScore = sc; bestOffset = off; }
-    }
-    const desiredYaw = wrapAngle(veh.yaw + bestOffset);
-    const dyaw = wrapAngle(desiredYaw - veh.yaw);
-    let steerLeft = clamp(dyaw * 2.4, -1, 1);
-    let throttle = Math.abs(dyaw) > 1.0 ? 0.3 : Math.abs(dyaw) > 0.5 ? 0.62 : 0.95;
-
-    // Repel from parallel side walls instead of grinding along them.
-    if (leftClear < 5.5) steerLeft -= (5.5 - leftClear) * 0.24;
-    if (rightClear < 5.5) steerLeft += (5.5 - rightClear) * 0.24;
-    steerLeft = clamp(steerLeft, -1, 1);
-
-    // Gentle separation from nearby friendly/neutral hulls so a column of tanks doesn't jam nose-to-tail
+    // Soft separation from other hulls ahead so armored columns fan around rather than shoving nose-to-tail.
     for (const ov of this.vehicles) {
-      if (ov === veh || !ov.alive || ov.isStatic) continue;
-      const ox = veh.pos.x - ov.pos.x, oz = veh.pos.z - ov.pos.z;
-      const od = Math.hypot(ox, oz);
-      if (od < 8.5 && od > 0.01) {
-        const oYaw = Math.atan2(-ox, -oz);
-        steerLeft += clamp(wrapAngle(oYaw - veh.yaw), -1, 1) * 0.45 * (1 - od / 8.5);
+      if (ov === veh || !ov.alive || ov.isStatic || ov.isAircraft || Math.abs(ov.pos.y - veh.pos.y) > 4) continue;
+      const dx = ov.pos.x - veh.pos.x, dz = ov.pos.z - veh.pos.z;
+      const od = Math.hypot(dx, dz);
+      if (od >= 13 || od < 0.01) continue;
+      const toOther = Math.atan2(-dx, -dz);
+      const relOther = wrapAngle(toOther - veh.yaw);
+      if (Math.abs(relOther) < 1.25) {
+        const side = relOther > 0.06 ? -1 : relOther < -0.06 ? 1 : (veh.id < ov.id ? 1 : -1);
+        steerLeft += side * (1 - od / 13) * 1.15;
       }
     }
     steerLeft = clamp(steerLeft, -1, 1);
 
-    // Overwatch halt only once inside the point interior (close to slot, not 46m outside), holding overwatch facing threat bearing.
-    if (hasGoal && distToGoal < 5.5 && frontClear > 8 && veh.aiDetourTimer <= 0) {
-      throttle = 0;
-      steerLeft = clamp(wrapAngle(veh.yaw - goalYaw) * -0.8, -0.35, 0.35);
+    // Keep TDM armor inside the combat area rather than circling out in the rear/base belt.
+    if (isTDM) {
+      const b = this.map.tdmBounds;
+      const nearEdge = veh.pos.x < b.minX + 14 || veh.pos.x > b.maxX - 14 || veh.pos.z < b.minZ + 14 || veh.pos.z > b.maxZ - 14;
+      if (nearEdge) {
+        const inwardYaw = Math.atan2(-((b.minX + b.maxX) * 0.5 - veh.pos.x), -((b.minZ + b.maxZ) * 0.5 - veh.pos.z));
+        steerLeft = clamp(steerLeft + clamp(wrapAngle(inwardYaw - veh.yaw) * 2, -1, 1) * 0.75, -1, 1);
+      }
     }
 
-    // Tight corner / nose-into-wall: stop feeding throttle into the wall and pivot toward the open side.
-    const sideAheadClear = Math.max(rayClear(-0.5, 14), rayClear(0.5, 14));
-    if (frontClear < 6.5 && sideAheadClear < 8.5 && veh.aiReverseTimer <= 0) {
+    // Reach the capture slot and hold to take/defend it; TDM switches targets on arrival instead of parking.
+    if (!isTDM && distToGoal < arriveDist + 1.5 && frontClear > 7 && veh.aiDetourTimer <= 0 && veh.aiReverseTimer <= 0 && veh.aiPivotTimer <= 0) {
+      throttle = 0;
+      steerLeft = 0;
+    }
+
+    // Nose/corner blocked with both diagonals obstructed: pivot in place toward open side.
+    const sideAheadClear = Math.max(corridorClear(-0.55, 14), corridorClear(0.55, 14));
+    if (frontClear < 5.8 && sideAheadClear < 8.2 && veh.aiReverseTimer <= 0 && veh.aiPivotTimer <= 0) {
       throttle = 0;
       steerLeft = leftClear >= rightClear ? 1 : -1;
     }
 
-    if (veh.aiDetourTimer > 0 && veh.aiReverseTimer <= 0) {
+    if (veh.aiDetourTimer > 0 && veh.aiReverseTimer <= 0 && veh.aiPivotTimer <= 0) {
       veh.aiDetourTimer = Math.max(0, veh.aiDetourTimer - dt);
-      const detourYaw = wrapAngle(goalYaw + veh.aiDetourDir * 0.95);
-      const detourDyaw = wrapAngle(detourYaw - veh.yaw);
-      if (rayClear(0, 14) > 7) {
-        steerLeft = clamp(detourDyaw * 1.6, -1, 1);
-        throttle = Math.abs(detourDyaw) > 1.1 ? 0.25 : 0.8;
+      const detourRel = wrapAngle(goalDiff + veh.aiDetourDir * 0.85);
+      if (corridorClear(detourRel * 0.6, 16) > 7) {
+        steerLeft = clamp(steerLeft * 0.35 + clamp(detourRel * 1.5, -1, 1) * 0.65, -1, 1);
+        throttle = Math.max(throttle, Math.abs(detourRel) > 1.0 ? 0.28 : 0.78);
       }
     }
 
-    if (veh.aiReverseTimer > 0) {
+    if (veh.aiPivotTimer > 0) {
+      veh.aiPivotTimer = Math.max(0, veh.aiPivotTimer - dt);
+      throttle = 0;
+      steerLeft = veh.aiEscapeSteer;
+      if (frontClear > 10 && Math.abs(goalDiff) < 0.55) veh.aiPivotTimer = 0;
+    } else if (veh.aiReverseTimer > 0) {
       veh.aiReverseTimer = Math.max(0, veh.aiReverseTimer - dt);
       const rearClear = rayClear(Math.PI, 10);
       if (rearClear < 3.8) {
-        // Rear also against a wall: switch to stationary pivot toward open space.
         veh.aiReverseTimer = 0;
+        veh.aiPivotTimer = 1.45;
         throttle = 0;
         steerLeft = veh.aiEscapeSteer;
       } else {
         throttle = -0.85;
-        // Negative steer while reversing swings the rear toward the open side.
-        steerLeft = -veh.aiEscapeSteer * 0.75;
+        steerLeft = -veh.aiEscapeSteer * 0.7;
       }
     }
 
     const prevX = veh.pos.x, prevZ = veh.pos.z, prevYaw = veh.yaw;
-    veh.integrateDrive(dt, col, throttle, steerLeft);
+    if (shouldMove || Math.abs(throttle) > 0 || Math.abs(steerLeft) > 0) {
+      veh.integrateDrive(dt, col, throttle, steerLeft);
+    } else {
+      veh.speed = 0;
+      veh.integrateDrive(dt, col, 0, 0);
+    }
+
+    // Vehicles drive in from home pads without teleporting; once inside the TDM combat zone, keep them in it.
+    if (isTDM) {
+      const b = this.map.tdmBounds;
+      const inside = veh.pos.x >= b.minX && veh.pos.x <= b.maxX && veh.pos.z >= b.minZ && veh.pos.z <= b.maxZ;
+      if (inside) veh.aiEnteredCombatZone = true;
+      if (veh.aiEnteredCombatZone) {
+        veh.pos.x = clamp(veh.pos.x, b.minX + 4, b.maxX - 4);
+        veh.pos.z = clamp(veh.pos.z, b.minZ + 4, b.maxZ - 4);
+      }
+    }
+
     const moved = Math.hypot(veh.pos.x - prevX, veh.pos.z - prevZ);
     const yawStep = Math.abs(wrapAngle(veh.yaw - prevYaw));
 
-    if (veh.aiReverseTimer <= 0) {
+    if (shouldMove && veh.aiReverseTimer <= 0 && veh.aiPivotTimer <= 0) {
       const expected = Math.abs(throttle) * veh.maxSpeed * dt;
-      if ((throttle > 0.2 && (moved < expected * 0.22 || (veh.lastDriveBlocked && Math.abs(veh.speed) < 1.5)))
-        || (throttle === 0 && Math.abs(steerLeft) > 0.5 && yawStep < 0.002)) {
+      if ((throttle > 0.3 && (moved < expected * 0.22 || (veh.lastDriveBlocked && Math.abs(veh.speed) < 1.5)))
+        || (throttle === 0 && Math.abs(steerLeft) > 0.5 && yawStep < 0.001)) {
         veh.aiStuckTimer += dt;
       } else {
-        veh.aiStuckTimer = Math.max(0, veh.aiStuckTimer - dt * 0.8);
+        veh.aiStuckTimer = Math.max(0, veh.aiStuckTimer - dt);
       }
-      if (veh.aiStuckTimer >= 1.0) {
-        const leftSpace = leftClear + rayClear(0.8, 18) * 0.5;
-        const rightSpace = rightClear + rayClear(-0.8, 18) * 0.5;
-        const dir = leftSpace > rightSpace + 1 ? 1 : rightSpace > leftSpace + 1 ? -1 : -veh.aiDetourDir;
-        veh.aiDetourDir = dir || 1;
-        veh.aiEscapeSteer = dir || 1;
-        veh.aiReverseTimer = veh.type === 'mbt' ? 1.8 : 1.5;
-        veh.aiDetourTimer = 4.2;
-        veh.aiStuckTimer = 0;
+      if (veh.aiStuckTimer >= 0.85 && this.now - veh.aiLastRecoveryTime > 1.7) {
+        this.triggerVehicleRecovery(veh, leftClear, rightClear, rayClear);
+      }
+    } else {
+      veh.aiStuckTimer = Math.max(0, veh.aiStuckTimer - dt * 2);
+    }
+
+    // Net-progress watchdog catches oscillation / repeated reverse loops that per-frame checks miss.
+    if (shouldMove) {
+      veh.aiProgressTimer += dt;
+      if (veh.aiProgressTimer >= 2.5) {
+        const disp = Math.hypot(veh.pos.x - veh.aiProgressAnchorX, veh.pos.z - veh.aiProgressAnchorZ);
+        veh.aiProgressTimer = 0;
+        veh.aiProgressAnchorX = veh.pos.x;
+        veh.aiProgressAnchorZ = veh.pos.z;
+        if (disp < 2.5) {
+          veh.aiStuckTimeNoProgress += 2.5;
+          if (veh.aiStuckTimeNoProgress >= 7.5) {
+            this.recoverVehicleFromTrap(veh, goalX, goalZ);
+          } else if (this.now - veh.aiLastRecoveryTime > 1.7) {
+            this.triggerVehicleRecovery(veh, leftClear, rightClear, rayClear);
+          }
+        } else {
+          veh.aiStuckTimeNoProgress = Math.max(0, veh.aiStuckTimeNoProgress - 2.5);
+          veh.aiRecoveryCount = Math.max(0, veh.aiRecoveryCount - 1);
+        }
+      }
+    } else {
+      veh.aiProgressTimer = 0;
+      veh.aiProgressAnchorX = veh.pos.x;
+      veh.aiProgressAnchorZ = veh.pos.z;
+      veh.aiStuckTimeNoProgress = 0;
+    }
+
+    // Goal-distance watchdog: guarantees a vehicle circling locally still reaches the frontline or is relocated.
+    veh.aiGoalCheckTimer += dt;
+    if (veh.aiGoalCheckTimer >= 8) {
+      const startD = veh.aiGoalStartDist;
+      veh.aiGoalCheckTimer = 0;
+      veh.aiGoalStartDist = distToGoal;
+      if (shouldMove && startD > arriveDist + 15 && distToGoal > startD - 10) {
+        veh.aiNoGoalCycles++;
+        if (veh.aiNoGoalCycles >= 2) {
+          this.recoverVehicleFromTrap(veh, goalX, goalZ);
+        } else {
+          veh.aiPath = [];
+          veh.aiRepathTimer = 0;
+          this.triggerVehicleRecovery(veh, leftClear, rightClear, rayClear);
+        }
+      } else {
+        veh.aiNoGoalCycles = 0;
       }
     }
 
@@ -3984,14 +4303,16 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
         if (Math.abs(a.pos.y - b.pos.y) > 3.6) continue;
         const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z;
         const dist = Math.hypot(dx, dz);
-        const minD = 5.0;
+        const minD = a.isStatic || b.isStatic ? 5.2 : 6.4;
         if (dist >= minD || dist < 1e-4) continue;
         const nx = dx / dist, nz = dz / dist;
-        // Positional separation so hulls don't overlap pass-through
+        // Positional separation so hulls don't overlap pass-through, then push back out of static walls.
         const pushA = a.isStatic ? 0 : b.isStatic ? minD - dist : (minD - dist) * 0.5;
         const pushB = b.isStatic ? 0 : a.isStatic ? minD - dist : (minD - dist) * 0.5;
         a.pos.x -= nx * pushA; a.pos.z -= nz * pushA;
         b.pos.x += nx * pushB; b.pos.z += nz * pushB;
+        this.resolveVehicleStaticPenetration(a);
+        this.resolveVehicleStaticPenetration(b);
 
         const avx = a.vel3D?.x ?? 0, avz = a.vel3D?.z ?? 0, avy = a.vel3D?.y ?? 0;
         const bvx = b.vel3D?.x ?? 0, bvz = b.vel3D?.z ?? 0, bvy = b.vel3D?.y ?? 0;
@@ -4013,7 +4334,17 @@ export class BattleSession implements ShotGameContext, BotWorldContext {
         }
       }
     }
-  }
+  
+    // Keep AI-driven TDM ground vehicles inside combat bounds after pairwise hull separation pushes.
+    if (this.mode?.modeId === 'tdm') {
+      const b = this.map.tdmBounds;
+      for (const v of this.vehicles) {
+        if (!v.alive || v.isAircraft || v.isStatic || v.playerControlled || !v.aiEnteredCombatZone) continue;
+        v.pos.x = clamp(v.pos.x, b.minX + 4, b.maxX - 4);
+        v.pos.z = clamp(v.pos.z, b.minZ + 4, b.maxZ - 4);
+      }
+    }
+}
 
   private updateMenuPreview(dt: number): void {
     // Run world simulation continuously without mode end stopping match

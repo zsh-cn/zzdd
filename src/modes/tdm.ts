@@ -22,8 +22,39 @@ export class TDMMode extends GameMode {
       { x: b.minX + 40, z: b.minZ + 45 }, { x: b.maxX - 40, z: b.minZ + 45 },
       { x: b.minX + 45, z: b.maxZ - 45 }, { x: b.maxX - 45, z: b.maxZ - 45 },
       { x: cx - 60, z: cz + 20 }, { x: cx + 65, z: cz - 20 },
-    ];
+    ].map((h) => this.clampInside(h.x, h.z, 16));
     ctx.radioMessage('全面冲突开始！在高密度交战区内歼灭敌军，率先达成 100 次击杀！', true, true);
+  }
+
+  private clampInside(x: number, z: number, inset = 6): { x: number; z: number } {
+    const b = this.ctx.map.tdmBounds;
+    const mx = Math.min(inset, (b.maxX - b.minX) * 0.2);
+    const mz = Math.min(inset, (b.maxZ - b.minZ) * 0.2);
+    return {
+      x: Math.max(b.minX + mx, Math.min(b.maxX - mx, x)),
+      z: Math.max(b.minZ + mz, Math.min(b.maxZ - mz, z)),
+    };
+  }
+
+  private isInsideCombatZone(x: number, z: number, inset = 0): boolean {
+    const b = this.ctx.map.tdmBounds;
+    return x >= b.minX + inset && x <= b.maxX - inset && z >= b.minZ + inset && z <= b.maxZ - inset;
+  }
+
+  private isSpawnClear(x: number, z: number): boolean {
+    const map = this.ctx.map;
+    const y = map.heightAt(x, z);
+    if (map.collision.isPointInsideSolid(x, y + 0.9, z) || map.collision.isPointInsideSolid(x, y + 1.8, z)) return false;
+    return this.ctx.isPositionClear ? this.ctx.isPositionClear(x, y, z) : true;
+  }
+
+  private hasEnemyNear(x: number, z: number, team: TeamId, radius: number): boolean {
+    const rSq = radius * radius;
+    for (const s of this.ctx.soldiers) {
+      if (!s.alive || s.team === team) continue;
+      if ((s.pos.x - x) ** 2 + (s.pos.z - z) ** 2 < rSq) return true;
+    }
+    return false;
   }
 
   override getModeDisplayGoal(): string {
@@ -93,51 +124,88 @@ export class TDMMode extends GameMode {
   }
 
   getSpawnOptionsForTeam(team: TeamId): SpawnOption[] {
-    const map = this.ctx.map;
-    const b = map.tdmBounds;
-    // Two forward safe anchors inside/near combat zone edge per team
-    const isTeam0Side = true;
-    const anchorNorthZ = Math.max(b.minZ + 6, -125);
-    const anchorSouthZ = Math.min(b.maxZ - 6, 125);
-    const ownBase = team === 0
-      ? { x: map.bases[0].x * 0.3, z: Math.max(b.minZ - 35, -168) }
-      : { x: map.bases[1].x * 0.3, z: Math.min(b.maxZ + 35, 168) };
-    void isTeam0Side;
+    const b = this.ctx.map.tdmBounds;
+    const width = b.maxX - b.minX, depth = b.maxZ - b.minZ;
+    const insetX = Math.min(26, width * 0.2), insetZ = Math.min(26, depth * 0.2);
+    const basePos = this.clampInside((this.ctx.map.bases[team]?.x ?? 0) * 0.35, team === 0 ? b.minZ + insetZ : b.maxZ - insetZ, 26);
+    const flankDepthA = Math.min(depth * 0.28, insetZ + 20);
+    const flankDepthB = Math.min(depth * 0.34, insetZ + 32);
+    const f0 = this.clampInside(b.minX + width * 0.25, team === 0 ? b.minZ + flankDepthA : b.maxZ - flankDepthA, 20);
+    const f1 = this.clampInside(b.minX + width * 0.75, team === 0 ? b.minZ + flankDepthB : b.maxZ - flankDepthB, 20);
 
+    // Every fixed option is well inside tdmBounds (base spread radius 16 stays at least 10m inside).
     const out: SpawnOption[] = [
-      { id: `base_${team}`, label: '团队集结基地', sublabel: '安全后方复活点', type: 'base', x: ownBase.x, z: ownBase.z, safe: true },
-      { id: `flank_${team}_0`, label: '侧翼突击点', sublabel: '交战区侧翼快速增援', type: 'base', x: -70, z: team === 0 ? anchorNorthZ + 35 : anchorSouthZ - 35, safe: true },
-      { id: `flank_${team}_1`, label: '侧翼迂回点', sublabel: '交战区另一侧', type: 'base', x: 72, z: team === 0 ? anchorNorthZ + 45 : anchorSouthZ - 45, safe: true },
-      ...this.squadSpawnOptions(team),
+      { id: `base_${team}`, label: '团队前线集结点', sublabel: '交战区内本方侧复活点', type: 'base', x: basePos.x, z: basePos.z, safe: true },
+      { id: `flank_${team}_0`, label: '侧翼突击点', sublabel: '交战区左翼快速增援', type: 'base', x: f0.x, z: f0.z, safe: true },
+      { id: `flank_${team}_1`, label: '侧翼迂回点', sublabel: '交战区右翼快速增援', type: 'base', x: f1.x, z: f1.z, safe: true },
+      // Squad spawns are only offered while the teammate itself is safely inside the combat zone.
+      ...this.squadSpawnOptions(team).filter((o) => this.isInsideCombatZone(o.x, o.z, 14) && this.isSpawnClear(o.x, o.z)),
     ];
-    void map;
     return out;
   }
 
-  getBotSpawnPosition(team: TeamId): { x: number; y: number; z: number; yaw: number } {
+  protected override resolveSpawnCoord(opt: SpawnOption | undefined, team: TeamId): { x: number; y: number; z: number; yaw: number } {
+    return this.findSafeSpawn(opt, team);
+  }
+
+  private findSafeSpawn(opt: SpawnOption | undefined, team: TeamId): { x: number; y: number; z: number; yaw: number } {
+    const b = this.ctx.map.tdmBounds;
     const map = this.ctx.map;
-    const b = map.tdmBounds;
-    const opts = this.getSpawnOptionsForTeam(team);
-    const chosen = Math.random() < 0.55 ? opts[1 + (Math.random() < 0.5 ? 0 : 1)] : opts[0];
-    for (let i = 0; i < 16; i++) {
-      const x = chosen.x + (Math.random() - 0.5) * 26;
-      const z = chosen.z + (Math.random() - 0.5) * 26;
-      // Keep inside or near combat zone so TDM stays intense
-      const cx = Math.max(b.minX, Math.min(b.maxX, x));
-      const cz = Math.max(b.minZ, Math.min(b.maxZ, z));
-      const y = map.heightAt(cx, cz);
-      if (!map.collision.isPointInsideSolid(cx, y + 1, cz)) {
-        return { x: cx, y, z: cz, yaw: team === 0 ? Math.PI : 0 };
+    let ax = opt?.x ?? (b.minX + b.maxX) * 0.5;
+    let az = opt?.z ?? (b.minZ + b.maxZ) * 0.5;
+    if (opt?.type === 'squad' && opt.soldierId !== undefined) {
+      const s = this.ctx.soldiers.find((it) => it.id === opt.soldierId && it.alive && it.team === team);
+      if (s && this.isInsideCombatZone(s.pos.x, s.pos.z, 8)) { ax = s.pos.x; az = s.pos.z; }
+    }
+    const spread = opt?.type === 'squad' ? 7 : 14;
+    const anchor = this.clampInside(ax, az, spread + 8);
+    ax = anchor.x; az = anchor.z;
+
+    const lookX = (b.minX + b.maxX) * 0.5, lookZ = (b.minZ + b.maxZ) * 0.5;
+    const makeResult = (x: number, z: number) => {
+      const p = this.clampInside(x, z, 5);
+      const y = map.heightAt(p.x, p.z);
+      const yaw = Math.atan2(-(lookX - p.x), -(lookZ - p.z));
+      return { x: p.x, y, z: p.z, yaw };
+    };
+
+    for (let tries = 0; tries < 32; tries++) {
+      const r = Math.sqrt(Math.random()) * spread;
+      const a = Math.random() * Math.PI * 2;
+      const p = this.clampInside(ax + Math.cos(a) * r, az + Math.sin(a) * r, 5);
+      if (!this.isSpawnClear(p.x, p.z)) continue;
+      if (tries < 22 && this.hasEnemyNear(p.x, p.z, team, 16)) continue;
+      return makeResult(p.x, p.z);
+    }
+
+    // Deterministic fallback rings and a full-grid sweep guarantee an in-bounds, non-solid spawn.
+    for (const radius of [0, 8, 14, 20, 28, 38, 50]) {
+      const count = radius === 0 ? 1 : 16;
+      for (let k = 0; k < count; k++) {
+        const a = (k / count) * Math.PI * 2;
+        const p = this.clampInside(ax + Math.cos(a) * radius, az + Math.sin(a) * radius, 5);
+        if (this.isSpawnClear(p.x, p.z)) return makeResult(p.x, p.z);
       }
     }
-    const cx = b.minX + 30 + Math.random() * (b.maxX - b.minX - 60);
-    const cz = team === 0 ? b.minZ + 15 : b.maxZ - 15;
-    return { x: cx, y: map.heightAt(cx, cz), z: cz, yaw: team === 0 ? Math.PI : 0 };
+    for (let x = b.minX + 12; x <= b.maxX - 12; x += 20) {
+      for (let z = b.minZ + 12; z <= b.maxZ - 12; z += 20) {
+        if (this.isSpawnClear(x, z)) return makeResult(x, z);
+      }
+    }
+    const center = this.clampInside(lookX, lookZ, 5);
+    return makeResult(center.x, center.z);
+  }
+
+  getBotSpawnPosition(team: TeamId): { x: number; y: number; z: number; yaw: number } {
+    const opts = this.getSpawnOptionsForTeam(team).filter((o) => o.type !== 'squad');
+    const pool = opts.length > 0 ? opts : this.getSpawnOptionsForTeam(team);
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    return this.findSafeSpawn(chosen, team);
   }
 
   getSpawnPosition(optionId?: string): { x: number; y: number; z: number; yaw: number } {
-    const opts = this.getSpawnOptions();
+    const opts = this.getSpawnOptionsForTeam(this.ctx.playerTeam);
     const opt = opts.find((o) => o.id === optionId) ?? opts[0];
-    return this.resolveSpawnCoord(opt, this.ctx.playerTeam);
+    return this.findSafeSpawn(opt, this.ctx.playerTeam);
   }
 }

@@ -27,17 +27,108 @@ export class AudioEngine {
   private windGain: GainNode | null = null;
   private windSource: AudioBufferSourceNode | null = null;
   private ambientTimer = 6;
+  private resumePromise: Promise<void> | null = null;
+  private resumeStartedAt = 0;
+  private lastUnlockAt = -Infinity;
+  private lastSilentUnlockAt = -Infinity;
+  private hasRun = false;
+  private removeStateListener: (() => void) | null = null;
 
   init(): void {
-    if (this.ctx) {
-      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    this.unlock();
+  }
+
+  /** Unlock/resume audio from a user gesture, page focus restore, or automatic interruption recovery. */
+  unlock(): void {
+    if (this.ctx && this.ctx.state === 'closed') this.resetContextRefs();
+    if (!this.ctx) this.createContext();
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'closed') return;
+    this.lastUnlockAt = performance.now();
+    if (ctx.state === 'running') {
+      this.hasRun = true;
       return;
     }
+    // A short silent buffer + resume inside the gesture reliably unlocks WebKit/Chromium audio hardware.
+    const nowMs = performance.now();
+    if (nowMs - this.lastSilentUnlockAt > 500) {
+      this.lastSilentUnlockAt = nowMs;
+      try {
+        const silent = ctx.createBufferSource();
+        silent.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+        silent.connect(this.master ?? ctx.destination);
+        silent.start(0);
+      } catch { /* ignore */ }
+    }
+    this.requestResume(nowMs - this.resumeStartedAt > 1500);
+  }
+
+  private requestResume(forceRetry = false): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'closed' || ctx.state === 'running') return;
+    if (this.resumePromise && !forceRetry) return;
+    this.resumeStartedAt = performance.now();
+    try {
+      const pending = Promise.resolve(ctx.resume()).then(
+        () => { if (this.resumePromise === pending) this.resumePromise = null; },
+        () => { if (this.resumePromise === pending) this.resumePromise = null; },
+      );
+      this.resumePromise = pending;
+    } catch {
+      this.resumePromise = null;
+    }
+  }
+
+  /** True when sound nodes can be created without losing or indefinitely queueing them. */
+  private canSchedule(): boolean {
+    const ctx = this.ctx;
+    if (!ctx || !this.master || ctx.state === 'closed') return false;
+    if (ctx.state === 'running') { this.hasRun = true; return true; }
+    if (typeof document !== 'undefined' && document.hidden) return false;
+    this.requestResume();
+    // During an async resume, currentTime is frozen: scheduling now plays the sound once resume completes.
+    // Only allow this for an already-unlocked context (or right after a gesture) and for a short window so a
+    // blocked autoplay promise never accumulates hundreds of battlefield sounds.
+    const freshResume = this.resumePromise !== null && performance.now() - this.resumeStartedAt < 220;
+    return freshResume && (this.hasRun || performance.now() - this.lastUnlockAt < 2000);
+  }
+
+  private resetContextRefs(): void {
+    if (this.removeStateListener) {
+      try { this.removeStateListener(); } catch { /* ignore */ }
+      this.removeStateListener = null;
+    }
+    this.ctx = null;
+    this.master = null;
+    this.compressor = null;
+    this.reverbIn = null;
+    this.noiseBuffer = null;
+    this.whiteBuffer = null;
+    this.engineOsc = null;
+    this.engineSubOsc = null;
+    this.engineGain = null;
+    this.engineFilter = null;
+    this.engineLfo = null;
+    this.engineLfoGain = null;
+    this.engineHeli = false;
+    this.windGain = null;
+    this.windSource = null;
+    this.resumePromise = null;
+    this.hasRun = false;
+    // currentTime restarts from zero on a new AudioContext: clear old-context cooldown timestamps.
+    this.lastShotTimes = [];
+    this.lastRicochetTime = -10;
+    this.lastWhizTime = -10;
+    this.lastArmorTime = -10;
+  }
+
+  private createContext(): void {
     try {
       const AC = window.AudioContext || (window as any).webkitAudioContext;
       if (!AC) return;
-      const ctx = new AC();
+      const ctx = new AC({ latencyHint: 'interactive' });
       this.ctx = ctx;
+      this.hasRun = ctx.state === 'running';
       this.compressor = ctx.createDynamicsCompressor();
       this.compressor.threshold.value = -16;
       this.compressor.knee.value = 12;
@@ -111,15 +202,38 @@ export class AudioEngine {
       wind.start();
       this.windSource = wind;
       this.windGain = wg;
+
+      const onStateChange = () => {
+        if (this.ctx !== ctx) return;
+        if (ctx.state === 'running') {
+          this.hasRun = true;
+          if (this.master) {
+            this.master.gain.cancelScheduledValues(ctx.currentTime);
+            this.master.gain.setValueAtTime(this.volume, ctx.currentTime);
+          }
+        } else if (ctx.state === 'closed') {
+          this.resetContextRefs();
+        } else {
+          // Suspended/interrupted by OS, device switch or backgrounding: try to recover right away.
+          this.requestResume();
+        }
+      };
+      ctx.addEventListener('statechange', onStateChange);
+      this.removeStateListener = () => ctx.removeEventListener('statechange', onStateChange);
     } catch {
-      this.ctx = null;
+      this.resetContextRefs();
     }
   }
 
   setVolume(v: number): void {
     const val = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.75;
     this.volume = val;
-    if (this.master && this.ctx) this.master.gain.setTargetAtTime(val, this.ctx.currentTime, 0.05);
+    if (this.master && this.ctx && this.ctx.state !== 'closed') {
+      const t = this.ctx.currentTime;
+      this.master.gain.cancelScheduledValues(t);
+      if (this.ctx.state === 'running') this.master.gain.value = val;
+      else this.master.gain.setTargetAtTime(val, t, 0.03);
+    }
   }
 
   setWindIntensity(level: number): void {
@@ -168,9 +282,9 @@ export class AudioEngine {
     duration: number, gainVal: number, filterType: BiquadFilterType, freqStart: number, freqEnd: number,
     pan = 0, q = 0.9, delay = 0, wet = 0, white = false,
   ): void {
-    if (!this.ctx || this.ctx.state !== 'running' || !this.master || gainVal <= 0.0005) return;
+    if (!this.canSchedule() || !this.master || gainVal <= 0.0005) return;
     const buf = white ? (this.whiteBuffer ?? this.noiseBuffer) : this.noiseBuffer;
-    if (!buf) return;
+    if (!buf || !this.ctx) return;
     const ctx = this.ctx;
     const t = ctx.currentTime + Math.max(0, delay);
     const src = ctx.createBufferSource();
@@ -194,7 +308,7 @@ export class AudioEngine {
   }
 
   private tone(type: OscillatorType, freqStart: number, freqEnd: number, duration: number, gainVal: number, delay = 0, pan = 0, wet = 0): void {
-    if (!this.ctx || this.ctx.state !== 'running' || !this.master || gainVal <= 0.0008) return;
+    if (!this.canSchedule() || !this.master || !this.ctx || gainVal <= 0.0008) return;
     const ctx = this.ctx;
     const t = ctx.currentTime + Math.max(0, delay);
     const osc = ctx.createOscillator();
@@ -212,7 +326,7 @@ export class AudioEngine {
   }
 
   playGunshot(cat: WeaponCategory, suppressed: boolean, pos?: THREE.Vector3, isLocalPlayer = false): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule() || !this.ctx) return;
     const sp = this.spatial(pos, 24, suppressed ? 115 : 430);
     if (!sp) return;
     const now = this.ctx.currentTime;
@@ -314,7 +428,7 @@ export class AudioEngine {
   }
 
   playExplosion(pos?: THREE.Vector3, power = 1): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     const sp = this.spatial(pos, 55, 820);
     if (!sp) return;
     const g = Math.min(1.5, sp.gain * 2.5) * power;
@@ -341,7 +455,7 @@ export class AudioEngine {
   }
 
   playReload(duration = 2.0): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     const dur = Math.max(0.4, duration);
     // Magazine release click -> mag seat clack -> bolt release slap
     const clicks: [number, number, number][] = [
@@ -369,7 +483,7 @@ export class AudioEngine {
   }
 
   playHitmarker(headshot: boolean, killed: boolean): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     if (headshot) {
       this.tone('triangle', 1950, 1450, 0.07, 0.22);
       this.tone('sine', 2600, 2200, 0.06, 0.12, 0.02);
@@ -383,14 +497,14 @@ export class AudioEngine {
   }
 
   playFootstep(surface: 'ground' | 'concrete' | 'metal' | 'snow' = 'concrete'): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     const f = surface === 'snow' ? 850 : surface === 'metal' ? 1750 : surface === 'concrete' ? 1350 : 680;
     this.noiseBurst(0.06, surface === 'snow' ? 0.12 : 0.09, 'bandpass', f * (0.92 + Math.random() * 0.16), f * 0.55, (Math.random() - 0.5) * 0.25, 1.3, 0, 0.03);
     if (surface === 'metal') this.tone('sine', 520, 260, 0.05, 0.03);
   }
 
   playRadio(): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     this.noiseBurst(0.1, 0.07, 'bandpass', 1900, 1400, 0, 2.8, 0, 0.05);
     this.tone('sine', 1280, 1280, 0.06, 0.09, 0.11);
     this.tone('sine', 960, 960, 0.06, 0.08, 0.18);
@@ -421,7 +535,7 @@ export class AudioEngine {
 
   /** Metallic armor impact clang (hitting tanks or being hit inside a tank). */
   playArmorHit(pos?: THREE.Vector3): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule() || !this.ctx) return;
     const now = this.ctx.currentTime;
     if (now - this.lastArmorTime < 0.06) return;
     this.lastArmorTime = now;
@@ -434,7 +548,7 @@ export class AudioEngine {
 
   /** Ricocheting bullet whine off concrete/metal. */
   playRicochet(pos?: THREE.Vector3): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule() || !this.ctx) return;
     const now = this.ctx.currentTime;
     if (now - this.lastRicochetTime < 0.12) return;
     this.lastRicochetTime = now;
@@ -447,7 +561,7 @@ export class AudioEngine {
 
   /** Supersonic bullet snap passing close by the player. */
   playBulletWhiz(pan = 0): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule() || !this.ctx) return;
     const now = this.ctx.currentTime;
     if (now - this.lastWhizTime < 0.14) return;
     this.lastWhizTime = now;
@@ -459,13 +573,13 @@ export class AudioEngine {
   }
 
   playPromote(): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     const notes = [523, 659, 784, 1046, 1318];
     notes.forEach((n, i) => this.tone('triangle', n, n, 0.26, 0.16, i * 0.085, 0, 0.35));
   }
 
   setEngineLoop(active: boolean, rpm01 = 0.2, heliMode = false): void {
-    if (!this.ctx || !this.master) return;
+    if (!this.ctx || !this.master || this.ctx.state === 'closed') return;
     if (!Number.isFinite(rpm01)) rpm01 = 0.1;
     rpm01 = Math.max(0, Math.min(1, rpm01));
     if (active && this.engineOsc && this.engineHeli !== heliMode) {
@@ -540,7 +654,7 @@ export class AudioEngine {
   }
 
   playCannonFire(pos?: THREE.Vector3, isLocal = false): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     const sp = this.spatial(pos, 48, 900);
     if (!sp) return;
     const g = (isLocal ? 1.05 : 1.25) * sp.gain;
@@ -559,7 +673,7 @@ export class AudioEngine {
   }
 
   playRocketLaunch(pos?: THREE.Vector3): void {
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (!this.canSchedule()) return;
     const sp = this.spatial(pos, 32, 450);
     if (!sp) return;
     const dl = sp.distance > 50 ? Math.min(0.6, sp.distance / 343) : 0;

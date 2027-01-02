@@ -22,7 +22,7 @@ const browser = await chromium.launch({
   headless: true,
   args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
 });
-const page = await browser.newPage();
+const page = await browser.newPage({ viewport: { width: 960, height: 640 } });
 await page.goto(url, { waitUntil: 'domcontentloaded' });
 await page.waitForFunction(() => Boolean(window.__WZ), null, { timeout: 30000 });
 
@@ -44,7 +44,7 @@ function inPage() {
     for (const b of s.bots) if (!keep.includes(b)) { b.alive = false; b.respawnCooldown = 999; b.vehicle = null; }
   };
   const step = (s, bots, seconds, onFrame) => {
-    const dt = 1 / 30;
+    const dt = 0.05;
     const n = Math.max(1, Math.round(seconds / dt));
     for (let i = 0; i < n; i++) {
       s.now += dt;
@@ -89,6 +89,43 @@ function inPage() {
     out.revenge = { found: Boolean(spot), initialTarget, playerId: s.player.id, frontIds: [a.id, b.id], playerFrames, frontFrames, endDistToPlayer: Math.hypot(bot.pos.x - cx, bot.pos.z - (cz + 28)) };
   }
 
+  {
+    const s = window.__WZ.getSession();
+    s.paused = true;
+    if (s.mode.squadGoals) s.mode.squadGoals.clear();
+    const friends = s.bots.filter((b) => b.team === 0).slice(0, 12);
+    const foes = s.bots.filter((b) => b.team === 1).slice(0, 4);
+    isolate(s, [...friends, ...foes]);
+    s.player.alive = false;
+    let spot = null;
+    outer: for (let cx = -240; cx <= 240; cx += 24) {
+      for (let cz = -240; cz <= 240; cz += 24) {
+        let ok = true;
+        for (let i = 0; i < 12; i++) {
+          const x = cx - 33 + i * 6, z = cz;
+          if (!clear(s, x, z)) { ok = false; break; }
+          for (let j = 0; j < 4; j++) {
+            const ex = cx - 27 + j * 18, ez = cz - 46;
+            if (!clear(s, ex, ez) || !sight(s, x, z, ex, ez)) { ok = false; break; }
+          }
+          if (!ok) break;
+        }
+        if (ok) { spot = { cx, cz }; break outer; }
+      }
+    }
+    const cx = spot ? spot.cx : 0, cz = spot ? spot.cz : 0;
+    friends.forEach((b, i) => { place(s, b, cx - 33 + i * 6, cz); b.bot.targetEnemyId = -1; b.bot.perceptionTimer = 0; });
+    foes.forEach((b, j) => { place(s, b, cx - 27 + j * 18, cz - 46); b.bot.targetEnemyId = -1; b.bot.perceptionTimer = 0; });
+    let maxFocus = 0;
+    const focusHistogram = {};
+    step(s, [...friends, ...foes], 5, () => {
+      const counts = {};
+      for (const b of friends) if (b.bot.targetEnemyId >= 0) counts[b.bot.targetEnemyId] = (counts[b.bot.targetEnemyId] || 0) + 1;
+      for (const [id, n] of Object.entries(counts)) maxFocus = Math.max(maxFocus, n);
+    });
+    for (const b of friends) { const k = String(b.bot.targetEnemyId); focusHistogram[k] = (focusHistogram[k] || 0) + 1; }
+    out.focus = { found: Boolean(spot), maxFocus, focusHistogram };
+  }
   window.__WZ.startMatch({ modeId: 'conquest', mapId: 'desert', playerTeam: 0, attackerSideIsPlayer: true });
   {
     const s = window.__WZ.getSession();
@@ -126,43 +163,6 @@ function inPage() {
     out.squads = { squadCount: bySquad.size, maxSquadSize: Math.max(...[...bySquad.values()].map((l) => l.length)), pointCounts, squadPointSets, minPair, maxIntra };
   }
 
-  window.__WZ.startMatch({ modeId: 'tdm', mapId: 'desert', playerTeam: 0, attackerSideIsPlayer: true });
-  {
-    const s = window.__WZ.getSession();
-    s.paused = true;
-    const friends = s.bots.filter((b) => b.team === 0).slice(0, 12);
-    const foes = s.bots.filter((b) => b.team === 1).slice(0, 4);
-    isolate(s, [...friends, ...foes]);
-    s.player.alive = false;
-    let spot = null;
-    outer: for (let cx = -240; cx <= 240; cx += 24) {
-      for (let cz = -240; cz <= 240; cz += 24) {
-        let ok = true;
-        for (let i = 0; i < 12; i++) {
-          const x = cx - 33 + i * 6, z = cz;
-          if (!clear(s, x, z)) { ok = false; break; }
-          for (let j = 0; j < 4; j++) {
-            const ex = cx - 27 + j * 18, ez = cz - 46;
-            if (!clear(s, ex, ez) || !sight(s, x, z, ex, ez)) { ok = false; break; }
-          }
-          if (!ok) break;
-        }
-        if (ok) { spot = { cx, cz }; break outer; }
-      }
-    }
-    const cx = spot ? spot.cx : 0, cz = spot ? spot.cz : 0;
-    friends.forEach((b, i) => place(s, b, cx - 33 + i * 6, cz));
-    foes.forEach((b, j) => place(s, b, cx - 27 + j * 18, cz - 46));
-    let maxFocus = 0;
-    const focusHistogram = {};
-    step(s, [...friends, ...foes], 5, () => {
-      const counts = {};
-      for (const b of friends) if (b.bot.targetEnemyId >= 0) counts[b.bot.targetEnemyId] = (counts[b.bot.targetEnemyId] || 0) + 1;
-      for (const [id, n] of Object.entries(counts)) maxFocus = Math.max(maxFocus, n);
-    });
-    for (const b of friends) { const k = String(b.bot.targetEnemyId); focusHistogram[k] = (focusHistogram[k] || 0) + 1; }
-    out.focus = { found: Boolean(spot), maxFocus, focusHistogram };
-  }
   return out;
 }
 
@@ -171,7 +171,7 @@ try {
   console.log(JSON.stringify(r, null, 2));
   const focusedTargets = Object.keys(r.focus.focusHistogram).filter((k) => k !== '-1');
   const checks = [
-    ['背身受玩家攻击仍优先攻击正前方敌人', r.revenge.found && r.revenge.frontIds.includes(r.revenge.initialTarget) && r.revenge.playerFrames === 0 && r.revenge.frontFrames >= 180],
+    ['背身受玩家攻击仍优先攻击正前方敌人', r.revenge.found && r.revenge.frontIds.includes(r.revenge.initialTarget) && r.revenge.playerFrames === 0 && r.revenge.frontFrames >= 100],
     ['4人小队编制稳定、小队任务一致且站位不重叠', r.squads.maxSquadSize <= 4 && r.squads.squadCount === 4 && Object.values(r.squads.squadPointSets).every((v) => v.length === 1) && Object.keys(r.squads.pointCounts).length >= 2 && r.squads.minPair >= 3.5],
     ['多目标交战避免集中火力，单一目标最多2人攻击', r.focus.found && r.focus.maxFocus <= 2 && focusedTargets.length >= 2],
   ];

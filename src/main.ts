@@ -120,9 +120,14 @@ class WarZoneApp {
   }
 
   private bindGlobalEvents(): void {
-    window.addEventListener('pointerdown', () => {
-      audio.init();
-    });
+    // Unlock/resume WebAudio on the earliest capture-phase user gesture (before UI click handlers emit sounds).
+    const unlockAudio = () => audio.unlock();
+    window.addEventListener('pointerdown', unlockAudio, { capture: true, passive: true });
+    window.addEventListener('touchstart', unlockAudio, { capture: true, passive: true });
+    window.addEventListener('keydown', unlockAudio, { capture: true });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) audio.unlock(); });
+    window.addEventListener('focus', unlockAudio);
+    window.addEventListener('pageshow', unlockAudio);
 
     document.addEventListener('pointerlockchange', () => {
       const locked = document.pointerLockElement === this.canvas;
@@ -317,6 +322,7 @@ class WarZoneApp {
   }
 
   startMatch(cfg: MenuConfigState): void {
+    audio.unlock();
     this.mainMenu.config = { ...cfg };
     this.mainMenu.hide();
     this.endScreenUI.hide();
@@ -405,6 +411,7 @@ class WarZoneApp {
   }
 
   private enterRange(classId: ClassId): void {
+    audio.unlock();
     this.mainMenu.hide();
     this.deploymentUI.close();
     this.scoreboardUI.hide();
@@ -452,6 +459,7 @@ class WarZoneApp {
   }
 
   private resumeFromPause(): void {
+    audio.unlock();
     this.scoreboardUI.hide();
     if (this.session) this.session.paused = false;
     this.input.requestLock();

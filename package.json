@@ -9,8 +9,10 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "test": "npm run build && node tests/e2e.mjs && node tests/ai-behavior.mjs",
     "test:e2e": "node tests/e2e.mjs",
-    "test:ai": "npm run build && node tests/ai-behavior.mjs"
+    "test:ai": "node tests/ai-behavior.mjs",
+    "test:e2e:full": "npm run build && node tests/e2e-full.mjs"
   },
   "dependencies": {
     "three": "^0.170.0"
